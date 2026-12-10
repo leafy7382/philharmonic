@@ -31,7 +31,8 @@ def _audit_subagent_models(payload: Dict[str, Any], state: Dict[str, Any]) -> Di
             try: rec = json.loads(stripped)
             except (ValueError, json.JSONDecodeError): continue
             if isinstance(rec, dict) and rec.get("type") == "PLANNER_RESPONSE" and isinstance(m := rec.get("model"), str) and m.strip():
-                actual = m.strip(); break
+                actual = m.strip()
+                break
         if actual:
             checked += 1
             if _ESCALATION_MODEL_RE.search(actual) and "flash" not in actual.lower():

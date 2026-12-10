@@ -249,7 +249,8 @@ def _get_circuit_breaker(state: Dict[str, Any], payload: Optional[Dict[str, Any]
     cb_root = state.get("circuit_breaker")
     if not isinstance(cb_root, dict): cb_root = state["circuit_breaker"] = {}
     if "failure_streak" not in cb_root:
-        cb_root.clear(); cb_root.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0})
+        cb_root.clear()
+        cb_root.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0})
     if not isinstance(cb_root.get("seen_failures"), list): cb_root["seen_failures"] = []
     cb_root.setdefault("replan_count", 0)
     return cb_root
@@ -260,7 +261,8 @@ def _get_test_receipt(state: Dict[str, Any], payload: Optional[Dict[str, Any]] =
     if not isinstance(receipt_root, dict): receipt_root = state["test_receipt"] = {}
     if "dirty" not in receipt_root:
         prev_epoch = receipt_root.get("mutation_epoch", 0)
-        receipt_root.clear(); receipt_root.update({"dirty": False, "verified": False, "last_mutated_file": "", "last_test_cmd": "", "mutation_epoch": prev_epoch})
+        receipt_root.clear()
+        receipt_root.update({"dirty": False, "verified": False, "last_mutated_file": "", "last_test_cmd": "", "mutation_epoch": prev_epoch})
     receipt_root.setdefault("mutation_epoch", 0)
     return receipt_root
 

@@ -380,6 +380,64 @@ def _validate_spec_file_header(prompt_text: str, type_name: str) -> Tuple[Option
     return str(resolved_path), None
 
 
+def _resolve_subagent_target_model(
+    norm_type: str, raw_model: str, role_label: str, prompt_text: str,
+    mode: Optional[str], parsed_mode: Optional[str],
+) -> Tuple[Optional[Dict[str, Any]], str, str]:
+    """Resolve and validate capability tier and wire model for a subagent entry."""
+    tier_map, alias_map = get_model_tier_map(), get_model_alias_map()
+    default_tier = DEFAULT_TIER_BY_TYPE.get(norm_type, "standard")
+    matched_tiers = resolve_model_tiers(raw_model, tier_map=tier_map, alias_map=alias_map)
+    if norm_type in HIGH_REASONING_READONLY_TYPES:
+        target_tier = select_target_tier(matched_tiers, ALLOWED_HIGH_REASONING_TIERS, default_tier)
+    elif mode == "best_of_n":
+        target_tier = select_target_tier(matched_tiers, ALLOWED_BEST_OF_N_TIERS, default_tier)
+    elif (parsed_mode == "council" and norm_type in SCRATCH_ONLY_SUBAGENT_TYPES) or norm_type == "council":
+        target_tier = select_target_tier(matched_tiers, ALLOWED_COUNCIL_PROPOSER_TIERS, default_tier)
+    else:
+        if "frontier" in matched_tiers and not (matched_tiers & ALLOWED_STANDARD_SUBAGENT_TIERS):
+            std_wire, lite_wire = get_model_for_tier("standard", tier_map), get_model_for_tier("lite", tier_map)
+            allowed_desc = f"'{std_wire}'" if std_wire == lite_wire else f"'{std_wire}' or '{lite_wire}'"
+            return _deny(
+                f"Subagent '{role_label}' requested Model='{raw_model}' (frontier tier). Subagents must use {allowed_desc}."
+            ), "", ""
+        target_tier = select_target_tier(matched_tiers, ALLOWED_STANDARD_SUBAGENT_TIERS, default_tier)
+        if target_tier == "standard" and _is_simple_readonly_task(norm_type, prompt_text):
+            target_tier = "lite"
+    return None, target_tier, get_model_for_tier(target_tier, tier_map)
+
+
+def _check_concurrent_worker_conflicts(
+    norm_type: str, role_label: str, normalized_lens: Optional[str], allowed_files: Optional[List[str]],
+    workspace_mode: str, active_workers: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Enforce distinct reviewer lenses and disjoint ALLOWED_FILES across shared-workspace implementers."""
+    if norm_type == "reviewer" and normalized_lens:
+        for other in active_workers:
+            if str(other.get("type_name") or other.get("type") or "").strip().lower() == "reviewer":
+                if _normalize_review_lens(str(other.get("review_lens") or "")) == normalized_lens:
+                    return _deny(
+                        f"[ORCHESTRATOR GUARD] Duplicate REVIEW_LENS '{normalized_lens}' for reviewer '{role_label}'. "
+                        "Each concurrent reviewer must hold a distinct REVIEW_LENS."
+                    )
+    if norm_type == "implementer" and allowed_files:
+        for other in active_workers:
+            if str(other.get("type_name") or other.get("type") or "").strip().lower() != "implementer":
+                continue
+            other_allowed = other.get("allowed_files")
+            if not other_allowed:
+                continue
+            other_ws = str(other.get("workspace") or "inherit").strip().lower()
+            if workspace_mode.lower() != "inherit" and other_ws != "inherit":
+                continue
+            if (overlap := _find_allowed_files_overlap(allowed_files, other_allowed)) is not None:
+                return _deny(
+                    f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES between concurrent implementers sharing 'inherit' "
+                    f"workspace ('{overlap[0]}' vs '{overlap[1]}'). Assign disjoint ALLOWED_FILES or isolate lanes in 'branch'/'share' workspaces."
+                )
+    return None
+
+
 def _validate_and_prepare_subagent_entry(
     entry: Dict[str, Any],
     state: Optional[Dict[str, Any]] = None,
@@ -455,26 +513,9 @@ def _validate_and_prepare_subagent_entry(
             f"Workspace='share' for candidate '{role_label}' (got '{workspace_mode}')."
         )
 
-    tier_map, alias_map = get_model_tier_map(), get_model_alias_map()
-    default_tier = DEFAULT_TIER_BY_TYPE.get(norm_type, "standard")
-    matched_tiers = resolve_model_tiers(raw_model, tier_map=tier_map, alias_map=alias_map)
-    if norm_type in HIGH_REASONING_READONLY_TYPES:
-        target_tier = select_target_tier(matched_tiers, ALLOWED_HIGH_REASONING_TIERS, default_tier)
-    elif mode == "best_of_n":
-        target_tier = select_target_tier(matched_tiers, ALLOWED_BEST_OF_N_TIERS, default_tier)
-    elif (parsed_mode == "council" and norm_type in SCRATCH_ONLY_SUBAGENT_TYPES) or norm_type == "council":
-        target_tier = select_target_tier(matched_tiers, ALLOWED_COUNCIL_PROPOSER_TIERS, default_tier)
-    else:
-        if "frontier" in matched_tiers and not (matched_tiers & ALLOWED_STANDARD_SUBAGENT_TIERS):
-            std_wire, lite_wire = get_model_for_tier("standard", tier_map), get_model_for_tier("lite", tier_map)
-            allowed_desc = f"'{std_wire}'" if std_wire == lite_wire else f"'{std_wire}' or '{lite_wire}'"
-            return _entry_deny(
-                f"Subagent '{role_label}' requested Model='{raw_model}' (frontier tier). Subagents must use {allowed_desc}."
-            )
-        target_tier = select_target_tier(matched_tiers, ALLOWED_STANDARD_SUBAGENT_TIERS, default_tier)
-        if target_tier == "standard" and _is_simple_readonly_task(norm_type, prompt_text):
-            target_tier = "lite"
-    target_model = get_model_for_tier(target_tier, tier_map)
+    model_denial, target_tier, target_model = _resolve_subagent_target_model(norm_type, raw_model, role_label, prompt_text, mode, parsed_mode)
+    if model_denial is not None:
+        return model_denial, None, None
 
     allowed_files = _parse_allowed_files_header(prompt_text)
     normalized_lens: Optional[str] = None
@@ -488,30 +529,8 @@ def _validate_and_prepare_subagent_entry(
         if state is not None or batch_entries
         else []
     )
-    if norm_type == "reviewer" and normalized_lens:
-        for other in active_workers:
-            if str(other.get("type_name") or other.get("type") or "").strip().lower() == "reviewer":
-                if _normalize_review_lens(str(other.get("review_lens") or "")) == normalized_lens:
-                    return _entry_deny(
-                        f"[ORCHESTRATOR GUARD] Duplicate REVIEW_LENS '{normalized_lens}' for reviewer '{role_label}'. "
-                        "Each concurrent reviewer must hold a distinct REVIEW_LENS."
-                    )
-
-    if norm_type == "implementer" and allowed_files:
-        for other in active_workers:
-            if str(other.get("type_name") or other.get("type") or "").strip().lower() != "implementer":
-                continue
-            other_allowed = other.get("allowed_files")
-            if not other_allowed:
-                continue
-            other_ws = str(other.get("workspace") or "inherit").strip().lower()
-            if workspace_mode.lower() != "inherit" and other_ws != "inherit":
-                continue
-            if (overlap := _find_allowed_files_overlap(allowed_files, other_allowed)) is not None:
-                return _entry_deny(
-                    f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES between concurrent implementers sharing 'inherit' "
-                    f"workspace ('{overlap[0]}' vs '{overlap[1]}'). Assign disjoint ALLOWED_FILES or isolate lanes in 'branch'/'share' workspaces."
-                )
+    if conflict_denial := _check_concurrent_worker_conflicts(norm_type, role_label, normalized_lens, allowed_files, workspace_mode, active_workers):
+        return conflict_denial, None, None
 
     mutation_epoch = state.get("test_receipt", {}).get("mutation_epoch", 0) if isinstance(state, dict) else 0
     spawn_record: Dict[str, Any] = {
@@ -753,6 +772,114 @@ def _sync_sibling_recipient_state(
         pass
 
 
+def _check_send_message_impl_reuse(
+    payload: Dict[str, Any], recipient: str, recipient_meta: Dict[str, Any], spec_file: Optional[str]
+) -> Tuple[Optional[Dict[str, Any]], int, List[str], str, bool]:
+    """Validate SPEC_FILE phase boundary and max-2 reuse cap for root->implementer follow-ups."""
+    raw_prev_spec = str(recipient_meta.get("spec_file") or "").strip()
+    prev_spec = raw_prev_spec
+    if raw_prev_spec:
+        try:
+            p = Path(os.path.expanduser(raw_prev_spec))
+            prev_spec = str((p if p.is_absolute() else (PROJECT_ROOT / p)).resolve())
+        except (OSError, ValueError):
+            pass
+    if spec_file and ((prev_spec and spec_file != prev_spec) or (not prev_spec and str(recipient_meta.get("status") or "").strip().lower() == "completed")):
+        return _deny(
+            f"[ORCHESTRATOR GUARD] Phase boundary violation: implementer '{recipient}' cannot be reused for a new SPEC_FILE ('{Path(spec_file).name}'). "
+            "Spawn a fresh 'implementer' via invoke_subagent for each distinct phase."
+        ), 0, [], "", False
+    raw_reuse = recipient_meta.get("reuse_count", 0)
+    try:
+        reuse_count = 0 if isinstance(raw_reuse, bool) else int(raw_reuse or 0)
+    except (ValueError, TypeError):
+        reuse_count = 0
+    raw_ids = recipient_meta.get("reuse_call_ids")
+    reuse_call_ids = [str(x) for x in raw_ids if x] if isinstance(raw_ids, list) else []
+    call_id = _extract_call_id(payload)
+    is_reuse_retry = bool(call_id and call_id in reuse_call_ids)
+    if not is_reuse_retry and reuse_count >= MAX_IMPLEMENTER_REUSE_TURNS:
+        return _deny(
+            f"[ORCHESTRATOR GUARD] Implementer '{recipient}' reached max reuse limit ({MAX_IMPLEMENTER_REUSE_TURNS} send_message follow-ups). "
+            "Spawn a fresh 'implementer' via invoke_subagent to prevent context bloat and accuracy drift."
+        ), reuse_count, reuse_call_ids, call_id, is_reuse_retry
+    return None, reuse_count, reuse_call_ids, call_id, is_reuse_retry
+
+
+def _check_send_message_lite_tier(
+    recipient: str, target_meta: Optional[Dict[str, Any]], recipient_type: str, message: str
+) -> Optional[Dict[str, Any]]:
+    """Block code-mutation or complex (>3 rules) send_message tasks sent to lite-tier subagents."""
+    if not isinstance(target_meta, dict):
+        return None
+    target_tier = str(target_meta.get("model_tier") or "").strip().lower()
+    if not target_tier:
+        target_tier = infer_subagent_tier(target_meta.get("model"), recipient_type or target_meta.get("type"))
+    if target_tier == "lite" and (MUTATION_VERBS_RE.search(message) or len(NUMBERED_RULE_RE.findall(message)) > 3):
+        tier_map = get_model_tier_map()
+        lite_model = str(target_meta.get("model") or get_model_for_tier("lite", tier_map))
+        std_model = get_model_for_tier("standard", tier_map)
+        return _deny(
+            f"Recipient '{recipient}' is a lite-tier ('{lite_model}', {target_meta.get('type', 'scout')}) subagent. "
+            f"Do not send code mutation or multi-step (>3 rules) tasks to lite-tier ('{lite_model}') workers. "
+            f"Invoke a standard-tier ('{std_model}') subagent ('research' or 'implementer') instead."
+        )
+    return None
+
+
+def _persist_send_message_updates(
+    payload: Dict[str, Any], state: Dict[str, Any], subagent_info: Any, recipient_meta: Optional[Dict[str, Any]],
+    recipient_type: str, raw_recipient: str, recipient: str, message: str, parsed_allowed: Optional[List[str]],
+    spec_file: Optional[str], is_root: bool, is_root_impl_reuse: bool, is_reuse_retry: bool,
+    reuse_count: int, reuse_call_ids: List[str], call_id: str,
+    deferred_actions: Optional[List[Callable[[], None]]],
+) -> None:
+    """Persist local subagent metadata updates and schedule sibling brain synchronization."""
+    local_dirty = False
+    if spec_file and subagent_info:
+        subagent_info["spec_file"] = spec_file
+        local_dirty = True
+    if (replan_if_match := REPLAN_IF_HEADER_RE.search(message)) and subagent_info:
+        subagent_info["replan_if"] = replan_if_match.group(1).strip()
+        local_dirty = True
+    stage_match = STAGE_HEADER_RE.search(message)
+    if stage_match and subagent_info:
+        stage_val = stage_match.group(1).strip()
+        subagent_info["stage"] = stage_val
+        subagent_info.setdefault("stage_history", []).append(stage_val)
+        local_dirty = True
+    new_reuse_count: Optional[int] = None
+    new_reuse_call_ids: Optional[List[str]] = None
+    if is_root_impl_reuse and not is_reuse_retry:
+        new_reuse_count = reuse_count + 1
+        updated_ids = (reuse_call_ids + [call_id])[-MAX_IMPLEMENTER_REUSE_TURNS:] if call_id else None
+        new_reuse_call_ids = updated_ids
+        if isinstance(subagent_info, dict):
+            subagent_info["reuse_count"] = new_reuse_count
+            if updated_ids is not None:
+                subagent_info["reuse_call_ids"] = updated_ids
+            local_dirty = True
+    if recipient_type == "implementer" and recipient_meta and subagent_info is not None:
+        subagent_info["status"] = "active"
+        local_dirty = True
+    if parsed_allowed is not None and subagent_info:
+        subagent_info["allowed_files"] = parsed_allowed
+        local_dirty = True
+    known_recipient = isinstance(subagent_info, dict) or bool(recipient_meta)
+    if is_root and isinstance(subagent_info, dict):
+        subagent_info["dispatch_epoch"] = int(subagent_info.get("dispatch_epoch", 0) or 0) + 1
+        local_dirty = True
+    if local_dirty:
+        _save_state(payload, state)
+
+    if parsed_allowed is not None or stage_match is not None or (is_root and spec_file and recipient_meta) or (recipient_type == "implementer" and recipient_meta) or is_root:
+        _sync_sibling_recipient_state(
+            payload, raw_recipient, recipient, parsed_allowed, stage_match, recipient_type == "implementer", deferred_actions,
+            spec_file=spec_file if is_root else None, reuse_count=new_reuse_count, reuse_call_ids=new_reuse_call_ids,
+            bump_dispatch=is_root, known_recipient=known_recipient,
+        )
+
+
 def _handle_send_message(
     payload: Dict[str, Any],
     args: Dict[str, Any],
@@ -819,50 +946,14 @@ def _handle_send_message(
 
     is_root_impl_reuse = bool(is_root and recipient_type == "implementer" and recipient_meta)
     reuse_count, reuse_call_ids, call_id, is_reuse_retry = 0, [], "", False
-    if is_root_impl_reuse:
-        raw_prev_spec = str(recipient_meta.get("spec_file") or "").strip()
-        prev_spec = raw_prev_spec
-        if raw_prev_spec:
-            try:
-                p = Path(os.path.expanduser(raw_prev_spec))
-                prev_spec = str((p if p.is_absolute() else (PROJECT_ROOT / p)).resolve())
-            except (OSError, ValueError):
-                pass
-        if spec_file and ((prev_spec and spec_file != prev_spec) or (not prev_spec and str(recipient_meta.get("status") or "").strip().lower() == "completed")):
-            return _deny(
-                f"[ORCHESTRATOR GUARD] Phase boundary violation: implementer '{recipient}' cannot be reused for a new SPEC_FILE ('{Path(spec_file).name}'). "
-                "Spawn a fresh 'implementer' via invoke_subagent for each distinct phase."
-            )
-        raw_reuse = recipient_meta.get("reuse_count", 0)
-        try:
-            reuse_count = 0 if isinstance(raw_reuse, bool) else int(raw_reuse or 0)
-        except (ValueError, TypeError):
-            reuse_count = 0
-        raw_ids = recipient_meta.get("reuse_call_ids")
-        reuse_call_ids = [str(x) for x in raw_ids if x] if isinstance(raw_ids, list) else []
-        call_id = _extract_call_id(payload)
-        is_reuse_retry = bool(call_id and call_id in reuse_call_ids)
-        if not is_reuse_retry and reuse_count >= MAX_IMPLEMENTER_REUSE_TURNS:
-            return _deny(
-                f"[ORCHESTRATOR GUARD] Implementer '{recipient}' reached max reuse limit ({MAX_IMPLEMENTER_REUSE_TURNS} send_message follow-ups). "
-                "Spawn a fresh 'implementer' via invoke_subagent to prevent context bloat and accuracy drift."
-            )
+    if is_root_impl_reuse and recipient_meta is not None:
+        reuse_denial, reuse_count, reuse_call_ids, call_id, is_reuse_retry = _check_send_message_impl_reuse(payload, recipient, recipient_meta, spec_file)
+        if reuse_denial is not None:
+            return reuse_denial
 
     target_meta = subagent_info if isinstance(subagent_info, dict) else (recipient_meta if recipient_type else None)
-    if isinstance(target_meta, dict):
-        target_tier = str(target_meta.get("model_tier") or "").strip().lower()
-        if not target_tier:
-            target_tier = infer_subagent_tier(target_meta.get("model"), recipient_type or target_meta.get("type"))
-        if target_tier == "lite":
-            if MUTATION_VERBS_RE.search(message) or len(NUMBERED_RULE_RE.findall(message)) > 3:
-                tier_map = get_model_tier_map()
-                lite_model = str(target_meta.get("model") or get_model_for_tier("lite", tier_map))
-                std_model = get_model_for_tier("standard", tier_map)
-                return _deny(
-                    f"Recipient '{recipient}' is a lite-tier ('{lite_model}', {target_meta.get('type', 'scout')}) subagent. "
-                    f"Do not send code mutation or multi-step (>3 rules) tasks to lite-tier ('{lite_model}') workers. "
-                    f"Invoke a standard-tier ('{std_model}') subagent ('research' or 'implementer') instead."
-                )
+    if lite_denial := _check_send_message_lite_tier(recipient, target_meta, recipient_type, message):
+        return lite_denial
 
     parsed_allowed = _parse_allowed_files_header(message)
     if recipient_type == "implementer" and recipient_meta:
@@ -882,49 +973,11 @@ def _handle_send_message(
                         f"in 'inherit' workspace ('{overlap[0]}' vs '{overlap[1]}'). Wait for conflicting implementer to complete or assign disjoint ALLOWED_FILES."
                     )
 
-    local_dirty = False
-    if spec_file and subagent_info:
-        subagent_info["spec_file"] = spec_file
-        local_dirty = True
-    if (replan_if_match := REPLAN_IF_HEADER_RE.search(message)) and subagent_info:
-        subagent_info["replan_if"] = replan_if_match.group(1).strip()
-        local_dirty = True
-    stage_match = STAGE_HEADER_RE.search(message)
-    if stage_match and subagent_info:
-        stage_val = stage_match.group(1).strip()
-        subagent_info["stage"] = stage_val
-        subagent_info.setdefault("stage_history", []).append(stage_val)
-        local_dirty = True
-    new_reuse_count: Optional[int] = None
-    new_reuse_call_ids: Optional[List[str]] = None
-    if is_root_impl_reuse and not is_reuse_retry:
-        new_reuse_count = reuse_count + 1
-        updated_ids = (reuse_call_ids + [call_id])[-MAX_IMPLEMENTER_REUSE_TURNS:] if call_id else None
-        new_reuse_call_ids = updated_ids
-        if isinstance(subagent_info, dict):
-            subagent_info["reuse_count"] = new_reuse_count
-            if updated_ids is not None:
-                subagent_info["reuse_call_ids"] = updated_ids
-            local_dirty = True
-    if recipient_type == "implementer" and recipient_meta and subagent_info is not None:
-        subagent_info["status"] = "active"
-        local_dirty = True
-    if parsed_allowed is not None and subagent_info:
-        subagent_info["allowed_files"] = parsed_allowed
-        local_dirty = True
-    known_recipient = isinstance(subagent_info, dict) or bool(recipient_meta)
-    if is_root and isinstance(subagent_info, dict):
-        subagent_info["dispatch_epoch"] = int(subagent_info.get("dispatch_epoch", 0) or 0) + 1
-        local_dirty = True
-    if local_dirty:
-        _save_state(payload, state)
-
-    if parsed_allowed is not None or stage_match is not None or (is_root and spec_file and recipient_meta) or (recipient_type == "implementer" and recipient_meta) or is_root:
-        _sync_sibling_recipient_state(
-            payload, raw_recipient or "", recipient, parsed_allowed, stage_match, recipient_type == "implementer", deferred_actions,
-            spec_file=spec_file if is_root else None, reuse_count=new_reuse_count, reuse_call_ids=new_reuse_call_ids,
-            bump_dispatch=is_root, known_recipient=known_recipient,
-        )
+    _persist_send_message_updates(
+        payload, state, subagent_info, recipient_meta, recipient_type, raw_recipient or "", recipient, message,
+        parsed_allowed, spec_file, is_root, is_root_impl_reuse, is_reuse_retry, reuse_count, reuse_call_ids,
+        call_id, deferred_actions,
+    )
     return {"decision": "allow"}
 
 

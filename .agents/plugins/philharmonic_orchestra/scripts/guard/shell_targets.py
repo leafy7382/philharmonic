@@ -114,8 +114,12 @@ def _is_safe_readonly_git_tokens(arg_tokens: List[str], cur_dir: str, payload: D
         skip_req = skip_opt = saw_list = False
         eq_prefixes = tuple(f + "=" for f in (_GIT_LIST_REQ_VAL_OPTS | _GIT_LIST_OPT_VAL_OPTS)) + ("--color=", "--abbrev=")
         for t in sub_args:
-            if skip_req: skip_req = False; continue
-            if skip_opt and not t.startswith("-"): skip_opt = False; continue
+            if skip_req:
+                skip_req = False
+                continue
+            if skip_opt and not t.startswith("-"):
+                skip_opt = False
+                continue
             skip_opt = False
             if t == "--": return allow_dd and saw_list
             elif t in bool_f: saw_list = saw_list or t in {"-l", "--list", "-v", "--verify"}
@@ -169,7 +173,10 @@ def _sed_script_has_unsafe_cmd(script: str) -> bool:
     while i < n:
         while i < n and script[i] in " \t\r\n;{}": i += 1
         if i >= n: break
-        if script[i] == "#": nl = script.find("\n", i); i = n if nl < 0 else nl + 1; continue
+        if script[i] == "#":
+            nl = script.find("\n", i)
+            i = n if nl < 0 else nl + 1
+            continue
         while i < n:
             if script[i] in " \t,0123456789$+~!": i += 1
             elif script[i] == "/" or (script[i] == "\\" and i + 1 < n):
@@ -193,6 +200,247 @@ def _sed_script_has_unsafe_cmd(script: str) -> bool:
     return False
 
 
+def _is_protected_guard_target(target: str, eff_cwd: str, payload: Dict[str, Any]) -> bool:
+    return (
+        _is_guard_plugin_target(target, eff_cwd)
+        or _is_guard_state_target(target, payload=payload, cwd=eff_cwd)
+        or _target_is_ancestor_of_protected_guard(target, eff_cwd, payload)
+    )
+
+
+def _flag_protected_candidates(
+    candidates: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+) -> List[str]:
+    return [guard_sentinel] if any(c and _is_protected_guard_target(c, eff_cwd, payload) for c in candidates) else []
+
+
+def _extract_perm_mutator_targets(
+    verb: str, args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+) -> Tuple[List[str], bool]:
+    """Extract write targets and unverifiable flag for chmod/chown/chgrp."""
+    has_ref = after_dd = skip_ref = False
+    pos: List[str] = []
+    if verb == "chmod":
+        for tok in args:
+            if skip_ref:
+                has_ref, skip_ref = True, False
+            elif not after_dd and tok == "--":
+                after_dd = True
+            elif not after_dd and tok.startswith("--"):
+                opt, has_eq, _ = tok.partition("=")
+                if len(opt) >= 3 and "--reference".startswith(opt) and (len(opt) >= 5 or has_eq):
+                    has_ref, skip_ref = True, not has_eq
+                elif not (opt in _CHMOD_LONG_FLAGS or (len(opt) >= 3 and any(f.startswith(opt) for f in _CHMOD_LONG_FLAGS))):
+                    pos.append(tok)
+            elif not after_dd and len(tok) >= 2 and tok[0] == "-" and all(c in "Rfvc" for c in tok[1:]):
+                continue
+            else:
+                pos.append(tok)
+    else:
+        pw = walk_cli_flags(args, FlagSpec(val_opts=frozenset({"--reference", "--from"}), gnu_abbrev=True))
+        has_ref = "--reference" in pw.flags_seen or any(k == "--reference" for k, _ in pw.opt_pairs)
+        pos, skip_ref = list(pw.positionals), pw.missing_value
+    targets = pos if has_ref else pos[1:]
+    if skip_ref or any(_target_is_ancestor_of_protected_guard(t, eff_cwd, payload) for t in targets):
+        return [*targets, guard_sentinel], True
+    return targets, False
+
+
+def _extract_copy_move_targets(
+    verb: str, args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+) -> Tuple[List[str], bool]:
+    """Extract write targets and unverifiable flag for cp/mv/ln/install."""
+    cm_bad = frozenset({"-s", "--symbolic-link", "-l", "--link"}) if verb == "cp" else (frozenset({"--strip-program"}) if verb == "install" else frozenset())
+    cm_w = walk_cli_flags(
+        args,
+        FlagSpec(
+            val_opts=frozenset({"-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group"}),
+            short_val_chars="tSmog", bad_opts=cm_bad, bad_short_chars=("sl" if verb == "cp" else ""), gnu_abbrev=True,
+        ),
+    )
+    pos = list(cm_w.positionals)
+    t_dirs = [v for k, v in cm_w.opt_pairs if k in {"-t", "--target-directory"}]
+    has_unv = verb == "ln" or cm_w.bad_hit
+    is_inst_dir = verb == "install" and (
+        bool({"-d", "--directory"} & set(cm_w.flags_seen))
+        or any(f.startswith("--") and len(f) >= 3 and "--directory".startswith(f) for f in cm_w.flags_seen)
+    )
+    if is_inst_dir:
+        dests, srcs = list(pos), []
+    elif t_dirs:
+        dests, srcs = t_dirs, pos
+    elif len(pos) >= 2:
+        dests, srcs = [pos[-1]], pos[:-1]
+    else:
+        dests, srcs = list(pos), []
+    targets = dests + (srcs if verb == "mv" else [])
+    is_rec = verb == "cp" and (
+        bool({"-r", "-R", "-a", "--recursive", "--archive"} & set(cm_w.flags_seen))
+        or any(f.startswith("--") and len(f) >= 3 and ("--recursive".startswith(f) or "--archive".startswith(f)) for f in cm_w.flags_seen)
+    )
+    if (verb == "mv" or is_rec) and any(_target_is_ancestor_of_protected_guard(t, eff_cwd, payload) for t in srcs + dests):
+        targets.append(guard_sentinel)
+        has_unv = True
+    ws_roots = _allowed_roots(payload) if payload else [PROJECT_ROOT]
+    for src in srcs:
+        if not _is_within_allowed_roots(_resolve_cmd_target(src, eff_cwd), ws_roots) or _is_protected_guard_target(src, eff_cwd, payload):
+            targets.extend(_flag_protected_candidates([src], eff_cwd, payload, guard_sentinel))
+            has_unv = True
+    return targets, has_unv
+
+
+def _extract_sed_targets(
+    args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+) -> Tuple[List[str], bool]:
+    """Extract write targets and unverifiable flag for sed invocations."""
+    in_place = has_f = saw_ef = after_dd = False
+    skip_mode, scripts, pos = "", [], []
+    for tok in args:
+        if skip_mode:
+            if skip_mode == "e":
+                scripts.append(tok)
+            skip_mode = ""
+        elif not after_dd and tok == "--":
+            after_dd = True
+        elif not after_dd and tok.startswith("--"):
+            opt, has_eq, val = tok.partition("=")
+            if len(opt) >= 3 and "--in-place".startswith(opt):
+                in_place = True
+            elif len(opt) >= 3 and "--expression".startswith(opt):
+                saw_ef = True
+                if has_eq:
+                    scripts.append(val)
+                else:
+                    skip_mode = "e"
+            elif len(opt) >= 4 and "--file".startswith(opt):
+                saw_ef = has_f = True
+                skip_mode = "" if has_eq else "f"
+            elif len(opt) >= 3 and "--line-length".startswith(opt) and not has_eq:
+                skip_mode = "l"
+        elif not after_dd and tok.startswith("-") and tok != "-":
+            for k, ch in enumerate(tok[1:]):
+                if ch == "i":
+                    in_place = True
+                    break
+                if ch in "efl":
+                    saw_ef = saw_ef or ch in "ef"
+                    has_f = has_f or ch == "f"
+                    if rest := tok[1:][k + 1 :]:
+                        if ch == "e":
+                            scripts.append(rest)
+                    else:
+                        skip_mode = ch
+                    break
+        else:
+            pos.append(tok)
+    files = pos if saw_ef else pos[1:]
+    if not saw_ef and pos:
+        scripts.append(pos[0])
+    targets: List[str] = []
+    has_unv = False
+    if in_place:
+        has_unv = not files
+        targets.extend(files)
+    if has_f or skip_mode or any(_sed_script_has_unsafe_cmd(s) for s in scripts):
+        targets.extend(_flag_protected_candidates(files + scripts, eff_cwd, payload, guard_sentinel))
+        has_unv = True
+    return targets, has_unv
+
+
+def _extract_python_subcmd_targets(
+    sub: ParsedSubcmd, eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str,
+    *, is_piped_in: bool, has_in_redir: bool, cwd_unknown: bool,
+) -> Tuple[List[str], bool]:
+    """Extract write targets and unverifiable flag for python*/pypy* invocations."""
+    args = list(sub.args)
+    _, mode, target, mod_args = _parse_python_cli(args)
+    if mode == "meta" and not is_piped_in and not has_in_redir:
+        return [], False
+    if mode == "m" and target in {"pytest", "py.test", "unittest"}:
+        targets: List[str] = []
+        has_unv = False
+        if target != "unittest":
+            pt_tgts, pt_mut = _extract_pytest_target_check(mod_args, eff_cwd, payload)
+            targets.extend(pt_tgts)
+            has_unv = pt_mut
+        has_unv = (
+            has_unv or cwd_unknown or _is_guard_plugin_cwd(eff_cwd)
+            or _is_staging_or_tmp_path(_resolve_cmd_target(".", eff_cwd), payload)
+            or not _is_test_command(sub.raw, cur_dir=eff_cwd, payload=payload, parsed_sub=sub)
+            or not _check_test_runner_args(sub.verb, args, eff_cwd, payload)
+        )
+        return targets, has_unv
+    if mode == "script" and Path(target).name.lower() == "orchestrator_guard.py":
+        if not _is_readonly_canonical_guard_invocation(target, mod_args, eff_cwd, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown):
+            return [guard_sentinel], True
+        return [], False
+    return (_flag_protected_candidates(args, eff_cwd, payload, guard_sentinel) if mode != "c" else []), True
+
+
+def _extract_find_subcmd_targets(
+    args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+) -> Tuple[List[str], bool]:
+    """Validate find arguments and -exec subcommands."""
+    in_exec, ex_t, bad = False, [], False
+    for ft in args:
+        if in_exec and ft in {";", "+"}:
+            iv, iraw, _, iunv = _unwrap_shell_command_tokens_with_raw(ex_t)
+            bad = bad or iunv or not iv or not _is_canonical_cmd_path(iv, iraw) or iv in _SHELL_WRAPPER_VERBS or iv not in SAFE_READONLY_SHELL_VERBS
+            in_exec, ex_t = False, []
+        elif in_exec:
+            ex_t.append(ft)
+        elif ft in {"-delete", "-fls", "-execdir", "-ok", "-okdir"} or ft.startswith("-fprint"):
+            bad = True
+        elif ft == "-exec":
+            in_exec, ex_t = True, []
+    if bad or in_exec:
+        return _flag_protected_candidates(args, eff_cwd, payload, guard_sentinel), True
+    return [], False
+
+
+def _extract_xargs_subcmd_targets(
+    args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+) -> Tuple[List[str], bool]:
+    """Validate xargs target command against SAFE_XARGS_READONLY_CMDS."""
+    xw = walk_cli_flags(
+        args,
+        FlagSpec(
+            val_opts=frozenset({"-a", "--arg-file", "-I", "-L", "-n", "--max-args", "-P", "--max-procs", "-d", "--delimiter", "-E", "-s", "--max-chars", "--process-slot-var"}),
+            short_val_chars="aILnPdEs", stop_at_first_pos=True, gnu_abbrev=True,
+        ),
+    )
+    rem_x = args[xw.rest_index :]
+    xv = Path(rem_x[0]).name.lower() if rem_x else ""
+    if not rem_x or not _is_canonical_cmd_path(xv, rem_x[0]) or xv not in (SAFE_XARGS_READONLY_CMDS - {"rg", "printf"}):
+        return _flag_protected_candidates(rem_x + [v for _, v in xw.opt_pairs], eff_cwd, payload, guard_sentinel), True
+    return [], False
+
+
+def _extract_other_verb_targets(
+    sub: ParsedSubcmd, eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str,
+    *, is_piped_in: bool, has_in_redir: bool, cwd_unknown: bool,
+) -> Tuple[List[str], bool]:
+    """Handle dev-meta, test runners, linters, readonly verbs, find, xargs, and unknown verbs."""
+    verb, raw_tok, args = sub.verb, sub.raw_verb, list(sub.args)
+    bad_cwd = cwd_unknown or _is_guard_plugin_cwd(eff_cwd) or _is_staging_or_tmp_path(_resolve_cmd_target(".", eff_cwd), payload)
+    if not bad_cwd and _is_safe_dev_meta_cmd(verb, raw_tok, args, is_piped_in, has_in_redir):
+        return [], False
+    if verb in {"pytest", "py.test"} or _is_test_command(sub.raw, cur_dir=eff_cwd, payload=payload, parsed_sub=sub):
+        if verb in {"pytest", "py.test"}:
+            pt_tgts, pt_mut = _extract_pytest_target_check(args, eff_cwd, payload)
+            return pt_tgts, bad_cwd or pt_mut or not _is_test_command(sub.raw, cur_dir=eff_cwd, payload=payload, parsed_sub=sub)
+        return [], bad_cwd or not _check_test_runner_args(verb, args, eff_cwd, payload)
+    if verb in _LINTER_VERBS:
+        return [], not _is_safe_linter_subcmd(verb, args, eff_cwd, payload, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown)
+    if verb in SAFE_READONLY_SHELL_VERBS:
+        return [], False
+    if verb == "find":
+        return _extract_find_subcmd_targets(args, eff_cwd, payload, guard_sentinel)
+    if verb == "xargs":
+        return _extract_xargs_subcmd_targets(args, eff_cwd, payload, guard_sentinel)
+    return _flag_protected_candidates(args, eff_cwd, payload, guard_sentinel), True
+
+
 def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", payload: Optional[Dict[str, Any]] = None, *, check_unclosed: bool = True, parsed: Optional[ParsedCommand] = None) -> Tuple[List[str], bool]:
     """Extract shell write targets and detect unverifiable mutating or nested shell execution commands."""
     guard_sentinel, safe_payload = _guard_state_sentinel(), (payload if isinstance(payload, dict) else {})
@@ -209,143 +457,102 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
     eff_cwd, cwd_unknown, stdin_exec = initial_cwd, False, False
     use_pipe_meta = not sub_cmds or [s.raw for s in eff_p.subcmds] == list(sub_cmds)
     iter_subs = () if not sub_cmds else (eff_p.subcmds if use_pipe_meta else tuple(s for sc in sub_cmds for s in parse_shell_command(sc).subcmds))
-    _is_prot = lambda t: _is_guard_plugin_target(t, eff_cwd) or _is_guard_state_target(t, payload=safe_payload, cwd=eff_cwd) or _target_is_ancestor_of_protected_guard(t, eff_cwd, safe_payload)
-    _flag_prot = lambda cands: (write_targets.append(guard_sentinel), True)[1] if any(c and _is_prot(c) for c in cands) else False
 
     for sub in iter_subs:
         sc = sub.raw
-        is_piped_in, wt_start, sc_has_in = (sub.is_piped_in if use_pipe_meta else False), len(write_targets), sub.has_in_redir
+        is_piped_in = sub.is_piped_in if use_pipe_meta else False
+        wt_start, sc_has_in = len(write_targets), sub.has_in_redir
         has_in_redir = sc_has_in or stdin_exec
         write_targets.extend(sub.redir_targets)
         verb, raw_tok, args = sub.verb, sub.raw_verb, list(sub.args)
-        stdin_exec, has_unv = stdin_exec or (verb == "exec" and sc_has_in), has_unv or sub.unwrap_unv or sub.opaque or sub.has_named_fd or bool(sub.subshell_opens or sub.subshell_closes)
+        stdin_exec = stdin_exec or (verb == "exec" and sc_has_in)
+        has_unv = has_unv or sub.unwrap_unv or sub.opaque or sub.has_named_fd or bool(sub.subshell_opens or sub.subshell_closes)
         if verb and Path(raw_tok).name.lower() != "orchestrator_guard.py" and not _is_canonical_cmd_path(verb, raw_tok):
-            has_unv = _flag_prot([raw_tok, *args]) or True
+            write_targets.extend(_flag_protected_candidates([raw_tok, *args], eff_cwd, safe_payload, guard_sentinel))
+            has_unv = True
 
         new_cwd, is_cd, cd_unv = _advance_effective_cwd(sc, eff_cwd, parsed_sub=sub)
         if is_cd:
             eff_cwd, cwd_unknown = new_cwd, cwd_unknown or cd_unv
-            if verb in {"pushd", "popd"}: has_unv = True
-            if _is_guard_plugin_cwd(eff_cwd): has_unv = (write_targets.append(guard_sentinel), True)[1]
-        elif not verb: has_unv = has_unv or (bool(sc.strip()) and bool(sub.tokens))
-        elif any(ch in raw_tok for ch in "${}*?[]<>()"): has_unv = _flag_prot([raw_tok, *args]) or True
+            if verb in {"pushd", "popd"}:
+                has_unv = True
+            if _is_guard_plugin_cwd(eff_cwd):
+                write_targets.append(guard_sentinel)
+                has_unv = True
+        elif not verb:
+            has_unv = has_unv or (bool(sc.strip()) and bool(sub.tokens))
+        elif any(ch in raw_tok for ch in "${}*?[]<>()"):
+            write_targets.extend(_flag_protected_candidates([raw_tok, *args], eff_cwd, safe_payload, guard_sentinel))
+            has_unv = True
         elif verb in (_SHELL_WRAPPER_VERBS | _UNVERIFIABLE_WRAPPERS | _OPAQUE_EXEC_VERBS):
-            if not _is_safe_dev_meta_cmd(verb, raw_tok, args, is_piped_in, has_in_redir): has_unv = _flag_prot(args) or True
+            if not _is_safe_dev_meta_cmd(verb, raw_tok, args, is_piped_in, has_in_redir):
+                write_targets.extend(_flag_protected_candidates(args, eff_cwd, safe_payload, guard_sentinel))
+                has_unv = True
         elif Path(raw_tok).name.lower() == "orchestrator_guard.py":
-            if not _is_readonly_canonical_guard_invocation(raw_tok, args, eff_cwd, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown): has_unv = (write_targets.append(guard_sentinel), True)[1]
+            if not _is_readonly_canonical_guard_invocation(raw_tok, args, eff_cwd, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown):
+                write_targets.append(guard_sentinel)
+                has_unv = True
         elif spec := _SIMPLE_MUTATOR_SPECS.get(verb):
             pos, _ = _extract_positional_args(args, *spec)
             write_targets.extend(pos)
-            if verb in {"rm", "rmdir"} and any(_target_is_ancestor_of_protected_guard(t, eff_cwd, safe_payload) for t in pos): has_unv = (write_targets.append(guard_sentinel), True)[1]
+            if verb in {"rm", "rmdir"} and any(_target_is_ancestor_of_protected_guard(t, eff_cwd, safe_payload) for t in pos):
+                write_targets.append(guard_sentinel)
+                has_unv = True
         elif verb in _PERM_MUTATORS:
-            has_ref = after_dd = skip_ref = False; pos = []
-            if verb == "chmod":
-                for tok in args:
-                    if skip_ref: has_ref, skip_ref = True, False
-                    elif not after_dd and tok == "--": after_dd = True
-                    elif not after_dd and tok.startswith("--"):
-                        opt, has_eq, _ = tok.partition("=")
-                        if len(opt) >= 3 and "--reference".startswith(opt) and (len(opt) >= 5 or has_eq): has_ref, skip_ref = True, not has_eq
-                        elif not (opt in _CHMOD_LONG_FLAGS or (len(opt) >= 3 and any(f.startswith(opt) for f in _CHMOD_LONG_FLAGS))): pos.append(tok)
-                    elif not after_dd and len(tok) >= 2 and tok[0] == "-" and all(c in "Rfvc" for c in tok[1:]): continue
-                    else: pos.append(tok)
-            else:
-                pw = walk_cli_flags(args, FlagSpec(val_opts=frozenset({"--reference", "--from"}), gnu_abbrev=True))
-                has_ref, pos, skip_ref = ("--reference" in pw.flags_seen or any(k == "--reference" for k, _ in pw.opt_pairs)), list(pw.positionals), pw.missing_value
-            targets = pos if has_ref else pos[1:]
-            write_targets.extend(targets)
-            if skip_ref or any(_target_is_ancestor_of_protected_guard(t, eff_cwd, safe_payload) for t in targets): has_unv = (write_targets.append(guard_sentinel), True)[1]
+            tgts, sub_unv = _extract_perm_mutator_targets(verb, args, eff_cwd, safe_payload, guard_sentinel)
+            write_targets.extend(tgts)
+            has_unv = has_unv or sub_unv
         elif verb in _COPY_MOVE_MUTATORS:
-            cm_bad = frozenset({"-s", "--symbolic-link", "-l", "--link"}) if verb == "cp" else (frozenset({"--strip-program"}) if verb == "install" else frozenset())
-            cm_w = walk_cli_flags(args, FlagSpec(val_opts=frozenset({"-t", "--target-directory", "-S", "--suffix", "-m", "--mode", "-o", "--owner", "-g", "--group"}), short_val_chars="tSmog", bad_opts=cm_bad, bad_short_chars=("sl" if verb == "cp" else ""), gnu_abbrev=True))
-            pos, t_dirs = list(cm_w.positionals), [v for k, v in cm_w.opt_pairs if k in {"-t", "--target-directory"}]
-            has_unv = has_unv or verb == "ln" or cm_w.bad_hit
-            is_inst_dir = verb == "install" and (bool({"-d", "--directory"} & set(cm_w.flags_seen)) or any(f.startswith("--") and len(f) >= 3 and "--directory".startswith(f) for f in cm_w.flags_seen))
-            dests, srcs = (list(pos), []) if is_inst_dir else ((t_dirs, pos) if t_dirs else (([pos[-1]], pos[:-1]) if len(pos) >= 2 else (list(pos), [])))
-            write_targets.extend(dests + (srcs if verb == "mv" else []))
-            is_rec = verb == "cp" and (bool({"-r", "-R", "-a", "--recursive", "--archive"} & set(cm_w.flags_seen)) or any(f.startswith("--") and len(f) >= 3 and ("--recursive".startswith(f) or "--archive".startswith(f)) for f in cm_w.flags_seen))
-            if (verb == "mv" or is_rec) and any(_target_is_ancestor_of_protected_guard(t, eff_cwd, safe_payload) for t in srcs + dests): has_unv = (write_targets.append(guard_sentinel), True)[1]
-            ws_roots = _allowed_roots(safe_payload) if safe_payload else [PROJECT_ROOT]
-            for src in srcs:
-                if not _is_within_allowed_roots(_resolve_cmd_target(src, eff_cwd), ws_roots) or _is_prot(src): has_unv = _flag_prot([src]) or True
+            tgts, sub_unv = _extract_copy_move_targets(verb, args, eff_cwd, safe_payload, guard_sentinel)
+            write_targets.extend(tgts)
+            has_unv = has_unv or sub_unv
         elif verb == "dd":
             saw_of = False
             for tok in args:
-                if tok.startswith("of="): saw_of = True; write_targets.append(tok[3:])
-                elif tok.startswith("if=") and _is_prot(tok[3:]): has_unv = (write_targets.append(guard_sentinel), True)[1]
+                if tok.startswith("of="):
+                    saw_of = True
+                    write_targets.append(tok[3:])
+                elif tok.startswith("if=") and _is_protected_guard_target(tok[3:], eff_cwd, safe_payload):
+                    write_targets.append(guard_sentinel)
+                    has_unv = True
             has_unv = has_unv or not saw_of
         elif verb == "sed":
-            in_place = has_f = saw_ef = after_dd = False; skip_mode, scripts, pos = "", [], []
-            for tok in args:
-                if skip_mode: (scripts.append(tok) if skip_mode == "e" else None); skip_mode = ""
-                elif not after_dd and tok == "--": after_dd = True
-                elif not after_dd and tok.startswith("--"):
-                    opt, has_eq, val = tok.partition("=")
-                    if len(opt) >= 3 and "--in-place".startswith(opt): in_place = True
-                    elif len(opt) >= 3 and "--expression".startswith(opt): saw_ef = True; (scripts.append(val) if has_eq else (skip_mode := "e"))
-                    elif len(opt) >= 4 and "--file".startswith(opt): saw_ef = has_f = True; skip_mode = "" if has_eq else "f"
-                    elif len(opt) >= 3 and "--line-length".startswith(opt) and not has_eq: skip_mode = "l"
-                elif not after_dd and tok.startswith("-") and tok != "-":
-                    for k, ch in enumerate(tok[1:]):
-                        if ch == "i": in_place = True; break
-                        if ch in "efl":
-                            saw_ef, has_f = saw_ef or ch in "ef", has_f or ch == "f"
-                            if rest := tok[1:][k + 1 :]: scripts.append(rest) if ch == "e" else None
-                            else: skip_mode = ch
-                            break
-                else: pos.append(tok)
-            files = pos if saw_ef else pos[1:]
-            if not saw_ef and pos: scripts.append(pos[0])
-            if in_place: has_unv = has_unv or not files; write_targets.extend(files)
-            if has_f or skip_mode or any(_sed_script_has_unsafe_cmd(s) for s in scripts): has_unv = _flag_prot(files + scripts) or True
+            tgts, sub_unv = _extract_sed_targets(args, eff_cwd, safe_payload, guard_sentinel)
+            write_targets.extend(tgts)
+            has_unv = has_unv or sub_unv
         elif verb == "sort":
-            sw = walk_cli_flags(args, FlagSpec(val_opts=frozenset({"-o", "--output", "-k", "--key", "-t", "--field-separator", "-T", "--temporary-directory", "-S", "--buffer-size", "--compress-program", "--random-source", "--batch-size", "--parallel", "--files0-from"}), short_val_chars="oktTS", bad_opts=frozenset({"--compress-program"}), stop_at_dd=False, gnu_abbrev=True))
+            sw = walk_cli_flags(
+                args,
+                FlagSpec(
+                    val_opts=frozenset({"-o", "--output", "-k", "--key", "-t", "--field-separator", "-T", "--temporary-directory", "-S", "--buffer-size", "--compress-program", "--random-source", "--batch-size", "--parallel", "--files0-from"}),
+                    short_val_chars="oktTS", bad_opts=frozenset({"--compress-program"}), stop_at_dd=False, gnu_abbrev=True,
+                ),
+            )
             write_targets.extend(v for k, v in sw.opt_pairs if k in {"-o", "--output"})
             has_unv = has_unv or sw.bad_hit
         elif verb in {"printf", "rg"}:
-            has_unv = has_unv or walk_cli_flags(args, FlagSpec(bad_opts=frozenset({"-v" if verb == "printf" else "--pre"}), bad_short_chars=("v" if verb == "printf" else ""), stop_at_dd=False, gnu_abbrev=True)).bad_hit or (verb == "printf" and any("{" in t or "}" in t for t in args))
+            has_unv = (
+                has_unv
+                or walk_cli_flags(args, FlagSpec(bad_opts=frozenset({"-v" if verb == "printf" else "--pre"}), bad_short_chars=("v" if verb == "printf" else ""), stop_at_dd=False, gnu_abbrev=True)).bad_hit
+                or (verb == "printf" and any("{" in t or "}" in t for t in args))
+            )
         elif verb == "git":
-            if has_in_redir or not _is_safe_readonly_git_tokens(args, eff_cwd, safe_payload): has_unv = _flag_prot(args) or True
+            if has_in_redir or not _is_safe_readonly_git_tokens(args, eff_cwd, safe_payload):
+                write_targets.extend(_flag_protected_candidates(args, eff_cwd, safe_payload, guard_sentinel))
+                has_unv = True
         elif _PY_VERB_RE.match(verb):
-            _, mode, target, mod_args = _parse_python_cli(args)
-            if mode == "meta" and not is_piped_in and not has_in_redir: pass
-            elif mode == "m" and target in {"pytest", "py.test", "unittest"}:
-                if target != "unittest":
-                    pt_tgts, pt_mut = _extract_pytest_target_check(mod_args, eff_cwd, safe_payload)
-                    write_targets.extend(pt_tgts); has_unv = has_unv or pt_mut
-                has_unv = has_unv or cwd_unknown or _is_guard_plugin_cwd(eff_cwd) or _is_staging_or_tmp_path(_resolve_cmd_target(".", eff_cwd), safe_payload) or not _is_test_command(sc, cur_dir=eff_cwd, payload=safe_payload, parsed_sub=sub) or not _check_test_runner_args(verb, args, eff_cwd, safe_payload)
-            elif mode == "script" and Path(target).name.lower() == "orchestrator_guard.py":
-                if not _is_readonly_canonical_guard_invocation(target, mod_args, eff_cwd, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown): has_unv = (write_targets.append(guard_sentinel), True)[1]
-            else: has_unv = (_flag_prot(args) if mode != "c" else False) or True
+            tgts, sub_unv = _extract_python_subcmd_targets(sub, eff_cwd, safe_payload, guard_sentinel, is_piped_in=is_piped_in, has_in_redir=has_in_redir, cwd_unknown=cwd_unknown)
+            write_targets.extend(tgts)
+            has_unv = has_unv or sub_unv
         else:
-            bad_cwd = cwd_unknown or _is_guard_plugin_cwd(eff_cwd) or _is_staging_or_tmp_path(_resolve_cmd_target(".", eff_cwd), safe_payload)
-            if not bad_cwd and _is_safe_dev_meta_cmd(verb, raw_tok, args, is_piped_in, has_in_redir): pass
-            elif verb in {"pytest", "py.test"} or _is_test_command(sc, cur_dir=eff_cwd, payload=safe_payload, parsed_sub=sub):
-                if verb in {"pytest", "py.test"}:
-                    pt_tgts, pt_mut = _extract_pytest_target_check(args, eff_cwd, safe_payload)
-                    write_targets.extend(pt_tgts); has_unv = has_unv or bad_cwd or pt_mut or not _is_test_command(sc, cur_dir=eff_cwd, payload=safe_payload, parsed_sub=sub)
-                else: has_unv = has_unv or bad_cwd or not _check_test_runner_args(verb, args, eff_cwd, safe_payload)
-            elif verb in _LINTER_VERBS: has_unv = has_unv or not _is_safe_linter_subcmd(verb, args, eff_cwd, safe_payload, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown)
-            elif verb in SAFE_READONLY_SHELL_VERBS: pass
-            elif verb == "find":
-                in_exec, ex_t, bad = False, [], False
-                for ft in args:
-                    if in_exec and ft in {";", "+"}:
-                        iv, iraw, _, iunv = _unwrap_shell_command_tokens_with_raw(ex_t)
-                        bad, in_exec, ex_t = (bad or iunv or not iv or not _is_canonical_cmd_path(iv, iraw) or iv in _SHELL_WRAPPER_VERBS or iv not in SAFE_READONLY_SHELL_VERBS), False, []
-                    elif in_exec: ex_t.append(ft)
-                    elif ft in {"-delete", "-fls", "-execdir", "-ok", "-okdir"} or ft.startswith("-fprint"): bad = True
-                    elif ft == "-exec": in_exec, ex_t = True, []
-                if bad or in_exec: has_unv = _flag_prot(args) or True
-            elif verb == "xargs":
-                xw = walk_cli_flags(args, FlagSpec(val_opts=frozenset({"-a", "--arg-file", "-I", "-L", "-n", "--max-args", "-P", "--max-procs", "-d", "--delimiter", "-E", "-s", "--max-chars", "--process-slot-var"}), short_val_chars="aILnPdEs", stop_at_first_pos=True, gnu_abbrev=True))
-                rem_x = args[xw.rest_index :]
-                xv = Path(rem_x[0]).name.lower() if rem_x else ""
-                if not rem_x or not _is_canonical_cmd_path(xv, rem_x[0]) or xv not in (SAFE_XARGS_READONLY_CMDS - {"rg", "printf"}): has_unv = _flag_prot(rem_x + [v for _, v in xw.opt_pairs]) or True
-            else: has_unv = _flag_prot(args) or True
+            tgts, sub_unv = _extract_other_verb_targets(sub, eff_cwd, safe_payload, guard_sentinel, is_piped_in=is_piped_in, has_in_redir=has_in_redir, cwd_unknown=cwd_unknown)
+            write_targets.extend(tgts)
+            has_unv = has_unv or sub_unv
         if len(write_targets) > wt_start:
-            if cwd_unknown: has_unv = True
-            elif eff_cwd != initial_cwd: write_targets[wt_start:] = [_resolve_cmd_target(w, eff_cwd) for w in write_targets[wt_start:]]
+            if cwd_unknown:
+                has_unv = True
+            elif eff_cwd != initial_cwd:
+                write_targets[wt_start:] = [_resolve_cmd_target(w, eff_cwd) for w in write_targets[wt_start:]]
 
     return write_targets, has_unv or any(_has_shell_path_expansion(wt) for wt in write_targets)
 

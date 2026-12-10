@@ -44,7 +44,9 @@ def _read_quoted_span(text: str, i: int) -> Tuple[str, int, bool]:
         if q == '"' and text[j] == "\\" and j + 1 < n and text[j + 1] in ('"', "\\", "$", "`", "\n"):
             if text[j + 1] != "\n": chars.append(text[j + 1])
             j += 2
-        else: chars.append(text[j]); j += 1
+        else:
+            chars.append(text[j])
+            j += 1
     return "".join(chars), (j + 1 if j < n else n), j < n
 
 
@@ -105,48 +107,77 @@ def _preprocess_shell_heredocs_and_comments(cmd: str) -> Tuple[str, bool, bool]:
         ch = cmd[i]
         if ch == "\\":
             if i + 1 < n and cmd[i + 1] == "\n":
-                i += 2; continue
-            has_unclosed = has_unclosed or (i + 1 >= n); out.append(cmd[i : i + 2]); i += 2
+                i += 2
+                continue
+            has_unclosed = has_unclosed or (i + 1 >= n)
+            out.append(cmd[i : i + 2])
+            i += 2
         elif not in_dq and (cmd[i : i + 2] == "$'" or ch == "'"):
             _, end, closed = _read_quoted_span(cmd, i)
-            has_unclosed = has_unclosed or not closed; out.append(cmd[i:end]); i = end
+            has_unclosed = has_unclosed or not closed
+            out.append(cmd[i:end])
+            i = end
         elif ch == '"':
-            in_dq, _ = not in_dq, out.append(ch); i += 1
+            in_dq = not in_dq
+            out.append(ch)
+            i += 1
         elif not in_dq and ch == "#" and (not out or out[-1] in " \t\n;|&()"):
-            while i < n and cmd[i] != "\n": i += 1
+            while i < n and cmd[i] != "\n":
+                i += 1
         elif not in_dq and cmd[i : i + 3] == "<<<":
-            out.append("<<<"); i += 3
+            out.append("<<<")
+            i += 3
         elif not in_dq and cmd[i : i + 2] == "<<":
-            out.append("<<"); i += 2
+            out.append("<<")
+            i += 2
             strip_tabs = i < n and cmd[i] == "-"
-            if strip_tabs: out.append("-"); i += 1
-            while i < n and cmd[i] in " \t": out.append(cmd[i]); i += 1
+            if strip_tabs:
+                out.append("-")
+                i += 1
+            while i < n and cmd[i] in " \t":
+                out.append(cmd[i])
+                i += 1
             dparts, was_q, bad_d = [], False, False
             while i < n and cmd[i] not in " \t\n;|&()<>":
                 if cmd[i] == "\\" and i + 1 < n:
-                    was_q, _, i = True, (dparts.append(cmd[i + 1]), out.append(cmd[i : i + 2])), i + 2
+                    was_q = True
+                    dparts.append(cmd[i + 1])
+                    out.append(cmd[i : i + 2])
+                    i += 2
                 elif cmd[i : i + 2] == "$'" or cmd[i] in ("'", '"'):
                     dec, end, closed = _read_quoted_span(cmd, i)
-                    was_q, bad_d, _, i = True, bad_d or not closed, (dparts.append(dec), out.append(cmd[i:end])), end
+                    was_q = True
+                    bad_d = bad_d or not closed
+                    dparts.append(dec)
+                    out.append(cmd[i:end])
+                    i = end
                 else:
-                    dparts.append(cmd[i]); out.append(cmd[i]); i += 1
+                    dparts.append(cmd[i])
+                    out.append(cmd[i])
+                    i += 1
             delim = "".join(dparts)
-            if bad_d or not delim or (not was_q and ("$" in delim or "`" in delim)): has_unclosed = True
+            if bad_d or not delim or (not was_q and ("$" in delim or "`" in delim)):
+                has_unclosed = True
             else:
-                if not was_q: has_h_subst = True
+                if not was_q:
+                    has_h_subst = True
                 pending.append((delim, strip_tabs))
         elif not in_dq and ch == "\n":
-            out.append("\n"); i += 1
+            out.append("\n")
+            i += 1
             for delim, strip_tabs in pending:
                 matched = False
                 while i < n:
                     le = cmd.find("\n", i)
                     raw_line, i = (cmd[i:], n) if le == -1 else (cmd[i:le], le + 1)
-                    if (raw_line.lstrip("\t") if strip_tabs else raw_line) == delim: matched = True; break
+                    if (raw_line.lstrip("\t") if strip_tabs else raw_line) == delim:
+                        matched = True
+                        break
                 has_unclosed = has_unclosed or not matched
             pending.clear()
         else:
-            out.append(ch); i += 1
+            out.append(ch)
+            i += 1
     return "".join(out), has_h_subst, has_unclosed or in_dq or bool(pending)
 
 
@@ -168,19 +199,26 @@ def _split_shell_tokens_raw_with_meta(text: str, *, _preprocessed: bool = False)
 
     while i < n:
         ch = text[i]
-        if ch in " \t\n": _flush()
+        if ch in " \t\n":
+            _flush()
         elif ch == "\\" and i + 1 < n:
             if text[i + 1] != "\n":
                 saw_quote = has_token = True
                 current.append(text[i + 1])
-            i += 2; continue
+            i += 2
+            continue
         elif text[i : i + 2] == "$'" or ch in ("'", '"'):
             dec, i, _ = _read_quoted_span(text, i)
-            current.append(dec); has_token = saw_quote = True; continue
+            current.append(dec)
+            has_token = saw_quote = True
+            continue
         elif ch in ("$", "<", ">") and i + 1 < n and text[i + 1] == "(":
-            current.append(ch + "("); has_token, i = True, i + 2; continue
+            current.append(ch + "(")
+            has_token, i = True, i + 2
+            continue
         elif ch in ("(", ")"):
-            _flush(); tokens.append((ch, False, True))
+            _flush()
+            tokens.append((ch, False, True))
         elif not has_token and ((ch in ("{", "}") and (i + 1 >= n or text[i + 1] in " \t\n()")) or (ch == "!" and (i + 1 >= n or text[i + 1] in " \t\n({"))):
             tokens.append((ch, False, True))
         elif ((ch in (">", "<") and not (i + 1 < n and text[i + 1] == "(")) or (ch == "&" and i + 1 < n and text[i + 1] == ">")) and (m_op := _TOKEN_REDIR_OP_RE.match(text, i)):
@@ -190,9 +228,12 @@ def _split_shell_tokens_raw_with_meta(text: str, *, _preprocessed: bool = False)
                 op, current, has_token, saw_quote = prefix + op, [], False, False
             else:
                 _flush()
-            tokens.append((op, True, True)); i = m_op.end(); continue
+            tokens.append((op, True, True))
+            i = m_op.end()
+            continue
         else:
-            current.append(ch); has_token = True
+            current.append(ch)
+            has_token = True
         i += 1
     _flush()
     return tokens
@@ -226,7 +267,8 @@ def _strip_redir_tokens_with_meta(raw_tokens: List[Tuple[str, bool, bool]]) -> T
         elif is_redir:
             skip_next = True
         else:
-            cleaned.append(tok); unquoted.append(is_unquoted)
+            cleaned.append(tok)
+            unquoted.append(is_unquoted)
     return cleaned, unquoted
 
 
@@ -244,10 +286,12 @@ def _parse_leading_env_assignments(cmd: str) -> Tuple[List[Tuple[str, bool, str]
                 dec, i, _ = _read_quoted_span(cmd, i)
                 val_chars.append(dec)
             elif cmd[i] == "\\" and i + 1 < n:
-                if cmd[i + 1] == "\n": i += 2
-                else: val_chars.append(cmd[i + 1]); i += 2
+                if cmd[i + 1] != "\n":
+                    val_chars.append(cmd[i + 1])
+                i += 2
             else:
-                val_chars.append(cmd[i]); i += 1
+                val_chars.append(cmd[i])
+                i += 1
         assignments.append((key, is_append, "".join(val_chars)))
     return assignments, cmd[i:].strip()
 
@@ -301,47 +345,69 @@ def walk_cli_flags(args: Sequence[str], spec: FlagSpec) -> FlagWalkResult:
     pos, opt_pairs, flags_seen = [], [], []
     bad_hit, after_dd, skip_opt, rest_index = False, False, "", len(args)
     for i, tok in enumerate(args):
-        if skip_opt: opt_pairs.append((skip_opt, tok)); skip_opt = ""
+        if skip_opt:
+            opt_pairs.append((skip_opt, tok))
+            skip_opt = ""
         elif not after_dd and tok == "--":
             if spec.stop_at_dd:
                 flags_seen.append("--")
-                if spec.stop_at_first_pos: rest_index = i + 1; break
+                if spec.stop_at_first_pos:
+                    rest_index = i + 1
+                    break
                 after_dd = True
             else:
-                if tok in spec.bad_opts: bad_hit = True
-                if spec.stop_at_first_pos: rest_index = i; break
+                if tok in spec.bad_opts:
+                    bad_hit = True
+                if spec.stop_at_first_pos:
+                    rest_index = i
+                    break
                 flags_seen.append(tok)
         elif not after_dd and tok.startswith("--"):
             opt, has_eq, val = tok.partition("=")
             matched_val: Optional[str] = opt if opt in spec.val_opts else None
             if matched_val is None and spec.gnu_abbrev and len(opt) >= 3:
                 vm = [v for v in spec.val_opts if v.startswith("--") and v.startswith(opt)]
-                if len(vm) == 1: matched_val = vm[0]
+                if len(vm) == 1:
+                    matched_val = vm[0]
             flags_seen.append(matched_val or opt)
             if opt in spec.bad_opts or (spec.gnu_abbrev and len(opt) >= 3 and any(b.startswith(opt) for b in spec.bad_opts if b.startswith("--"))):
                 bad_hit = True
             if matched_val is not None:
-                if has_eq: opt_pairs.append((matched_val, val))
-                else: skip_opt = matched_val
+                if has_eq:
+                    opt_pairs.append((matched_val, val))
+                else:
+                    skip_opt = matched_val
         elif not after_dd and tok.startswith("-") and tok != "-":
             opt, has_eq, val = tok.partition("=")
             is_bad = tok in spec.bad_opts or opt in spec.bad_opts
-            if is_bad: bad_hit = True
+            if is_bad:
+                bad_hit = True
             if tok in spec.val_opts:
-                flags_seen.append(tok); bad_hit = bad_hit or (len(tok) == 2 and tok[1] in spec.bad_short_chars); skip_opt = tok
-            elif has_eq and len(opt) > 2 and opt in spec.val_opts: flags_seen.append(opt); opt_pairs.append((opt, val))
-            elif is_bad and len(opt) > 2: flags_seen.append(opt)
+                flags_seen.append(tok)
+                bad_hit = bad_hit or (len(tok) == 2 and tok[1] in spec.bad_short_chars)
+                skip_opt = tok
+            elif has_eq and len(opt) > 2 and opt in spec.val_opts:
+                flags_seen.append(opt)
+                opt_pairs.append((opt, val))
+            elif is_bad and len(opt) > 2:
+                flags_seen.append(opt)
             else:
                 for k, ch in enumerate(tok[1:]):
                     flags_seen.append("-" + ch)
-                    if ch in spec.bad_short_chars: bad_hit = True
+                    if ch in spec.bad_short_chars:
+                        bad_hit = True
                     if ch in spec.short_val_chars:
-                        if k < len(tok[1:]) - 1: opt_pairs.append(("-" + ch, tok[1:][k + 1 :]))
-                        else: skip_opt = "-" + ch
+                        if k < len(tok[1:]) - 1:
+                            opt_pairs.append(("-" + ch, tok[1:][k + 1 :]))
+                        else:
+                            skip_opt = "-" + ch
                         break
         else:
-            if not after_dd and tok == "-" and tok in spec.bad_opts: bad_hit = True
-            if spec.stop_at_first_pos: rest_index = i; break
+            if not after_dd and tok == "-" and tok in spec.bad_opts:
+                bad_hit = True
+            if spec.stop_at_first_pos:
+                rest_index = i
+                break
             pos.append(tok)
     return FlagWalkResult(tuple(pos), tuple(opt_pairs), tuple(flags_seen), bad_hit, bool(skip_opt), rest_index)
 
@@ -385,39 +451,53 @@ def _unwrap_shell_command_tokens_with_raw(
                 unv = True
         if not rem or (flags[0] and rem[0] in _LEADING_GROUPING_WORDS): continue
         head = Path(rem[0]).name.lower()
-        if head in _UNVERIFIABLE_WRAPPERS: unv = opaque = True; break
+        if head in _UNVERIFIABLE_WRAPPERS:
+            unv = opaque = True
+            break
         if (head == "env" or head in _SAFE_WRAPPER_SPECS or head in {"uv", "poetry", "pipenv", "npx", "bunx"}) and not _is_canonical_cmd_path(head, rem[0]):
-            unv = opaque = True; break
+            unv = opaque = True
+            break
         if head == "env":
             _pop()
             while rem and rem[0] != "--":
                 t = rem[0]
-                if t == "-": _pop()
+                if t == "-":
+                    _pop()
                 elif t.startswith("-"):
                     ew = walk_cli_flags(rem, _ENV_FLAG_SPEC)
-                    if ew.bad_hit: unv = opaque = True; break
+                    if ew.bad_hit:
+                        unv = opaque = True
+                        break
                     del rem[: ew.rest_index], flags[: ew.rest_index]
                 elif re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*\+?=", t):
                     if _is_dangerous_env_assignment(_pop()):
                         unv = True
-                else: break
-            if opaque: break
-            if rem and rem[0] == "--": _pop()
+                else:
+                    break
+            if opaque:
+                break
+            if rem and rem[0] == "--":
+                _pop()
         elif spec := _SAFE_WRAPPER_SPECS.get(head):
             _pop()
             res = _consume_flags(spec[0], spec[1], bad_opts=(frozenset({"-o", "--output"}) if head == "time" else frozenset()), bad_shorts=("o" if head == "time" else ""), gnu_abbrev=True)
-            if head == "time" and res.bad_hit: opaque = True
+            if head == "time" and res.bad_hit:
+                opaque = True
             for _ in range(spec[2]):
-                if rem: _pop()
+                if rem:
+                    _pop()
         elif head in {"uv", "poetry", "pipenv"}:
             raw_head = _pop()
             if rem and all(t in {"-V", "--version", "-h", "--help"} for t in rem):
-                if out_arg_flags is not None: out_arg_flags.extend(flags)
-                if out_meta is not None: out_meta["opaque"] = opaque
+                if out_arg_flags is not None:
+                    out_arg_flags.extend(flags)
+                if out_meta is not None:
+                    out_meta["opaque"] = opaque
                 return head, raw_head, rem, unv
             _consume_flags(_RUNNER_GLOBAL_VAL_FLAGS, "Cp", stop_dd=False, bad_opts=_RUNNER_GLOBAL_VAL_FLAGS - {"--cache-dir"}, bad_shorts="Cp", gnu_abbrev=True)
             if rem and rem[0] == "run":
-                _pop(); _consume_flags(_RUNNER_RUN_VAL_FLAGS, "Csmpw", bad_opts=_RUNNER_RUN_VAL_FLAGS - {"--cache-dir"}, bad_shorts="Csmpw", gnu_abbrev=True)
+                _pop()
+                _consume_flags(_RUNNER_RUN_VAL_FLAGS, "Csmpw", bad_opts=_RUNNER_RUN_VAL_FLAGS - {"--cache-dir"}, bad_shorts="Csmpw", gnu_abbrev=True)
                 continue
             unv = True
             if out_arg_flags is not None: out_arg_flags.extend(flags)
@@ -454,7 +534,8 @@ def _parse_python_cli(arg_tokens: List[str]) -> Tuple[bool, str, str, List[str]]
                         val = rest or (arg_tokens[idx + 1] if idx + 1 < len(arg_tokens) else "")
                         return bool(val), ch, val, arg_tokens[idx + (1 if rest else 2) :]
                     if ch in "WX":
-                        skip_next = k == len(tok[1:]) - 1; break
+                        skip_next = k == len(tok[1:]) - 1
+                        break
                     if ch not in "BuOqsSEIvhV":
                         return False, "none", "", []
         else:
@@ -695,19 +776,31 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
         g_delta = opens = closes = 0
         for k, s, e, _ in sc_spans:
             if k == "raw":
-                seg = sc[s:e]; j, sn = 0, len(seg)
+                seg = sc[s:e]
+                j, sn = 0, len(seg)
                 while j < sn:
                     c2 = seg[j]
-                    if c2 in ("$", "<", ">") and j + 1 < sn and seg[j + 1] == "(": subst_depth += 1; j += 2; continue
-                    if c2 == "(": opens += 1; g_delta += 1
+                    if c2 in ("$", "<", ">") and j + 1 < sn and seg[j + 1] == "(":
+                        subst_depth += 1
+                        j += 2
+                        continue
+                    if c2 == "(":
+                        opens += 1
+                        g_delta += 1
                     elif c2 == ")":
-                        if subst_depth > 0: subst_depth -= 1
-                        else: closes += 1; g_delta -= 1
-                    elif c2 == "{": g_delta += 1
-                    elif c2 == "}": g_delta -= 1
+                        if subst_depth > 0:
+                            subst_depth -= 1
+                        else:
+                            closes += 1
+                            g_delta -= 1
+                    elif c2 == "{":
+                        g_delta += 1
+                    elif c2 == "}":
+                        g_delta -= 1
                     j += 1
         is_piped_in = (p_delim in ("|", "|&")) or pipe_depth > 0
-        if is_piped_in: pipe_depth = max(0, pipe_depth + g_delta)
+        if is_piped_in:
+            pipe_depth = max(0, pipe_depth + g_delta)
         folded = _fold_shell_line_continuations(sc)
         raw_toks = _split_shell_tokens_raw_with_meta(folded, _preprocessed=True)
         if any(is_r and (r_idx + 1 >= len(raw_toks) or raw_toks[r_idx + 1][1]) for r_idx, (_, is_r, _) in enumerate(raw_toks)):
@@ -718,7 +811,8 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
         has_in = any(is_r and "<" in tok for tok, is_r, _ in raw_toks)
         toks, uq = _strip_redir_tokens_with_meta(raw_toks)
         env_assigns, stripped_env = _parse_leading_env_assignments(folded)
-        arg_uq: List[bool] = []; meta: Dict[str, bool] = {}
+        arg_uq: List[bool] = []
+        meta: Dict[str, bool] = {}
         verb, raw_verb, args_list, unwrap_unv = _unwrap_shell_command_tokens_with_raw(toks, uq, out_arg_flags=arg_uq, out_meta=meta)
         subcmds.append(ParsedSubcmd(sc, p_delim, next_delim, sc_uq, g_delta, opens, closes, is_piped_in, tuple(raw_toks), sc_redirs, has_in, tuple(toks), tuple(uq), tuple(env_assigns), stripped_env, verb, raw_verb, tuple(args_list), tuple(arg_uq), unwrap_unv, bool(meta.get("opaque")), sc_named_fd))
     if subst_depth != 0 or _has_unbalanced_compound_blocks(subcmds):
@@ -891,10 +985,13 @@ def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str
         if not (stripped := s.stripped_env): continue
         sub_for_stripped = s if not s.env_assigns else None
         if (matched_decl := next((d for d in declared if stripped == d or stripped.startswith(d + " ")), None)) is not None:
-            if _is_trivial_eval_subcmd(stripped, parsed_sub=sub_for_stripped) or TRIVIAL_TEST_FLAG_RE.search(stripped[len(matched_decl) :]) or (check_next and s.next_delim in ("|", "|&", ";", "\n", "||", "&")): return False
-            matched_eval = True; continue
+            if _is_trivial_eval_subcmd(stripped, parsed_sub=sub_for_stripped) or TRIVIAL_TEST_FLAG_RE.search(stripped[len(matched_decl) :]) or (check_next and s.next_delim in ("|", "|&", ";", "\n", "||", "&")):
+                return False
+            matched_eval = True
+            continue
         next_dir, is_cd, cd_unv = _advance_effective_cwd(stripped, cur_eval_dir, parsed_sub=sub_for_stripped)
         if is_cd and not cd_unv and ((nd := Path(next_dir).resolve()) == (pr := PROJECT_ROOT.resolve()) or pr in nd.parents) and not _is_staging_or_tmp_path(str(nd), {}):
-            cur_eval_dir = str(nd); continue
+            cur_eval_dir = str(nd)
+            continue
         return False
     return matched_eval

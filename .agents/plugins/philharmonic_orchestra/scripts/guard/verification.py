@@ -669,6 +669,96 @@ def _has_unsafe_test_cwd(cmd: str, cmd_cwd: str, payload: Dict[str, Any], *, par
     return False
 
 
+def _claim_spawned_cids_from_output(
+    payload: Dict[str, Any], state: Dict[str, Any], output_text: str, call_id: str
+) -> None:
+    """Bind conversationIds returned in invoke_subagent output to matching pending spawns."""
+    subagents = state.setdefault("subagents", {})
+    pending = state.get("pending_spawns") if isinstance(state.get("pending_spawns"), list) else []
+    parent_cid = str(payload.get("conversationId") or "").strip().lower()
+    for raw_cid in re.findall(r'"conversationId"\s*:\s*"([0-9a-f-]{36})"', output_text, re.I):
+        cid_l = raw_cid.lower()
+        if cid_l == parent_cid or cid_l in subagents:
+            continue
+        idx = next((i for i, p in enumerate(pending) if isinstance(p, dict) and p.get("status", "active") == "active" and call_id and p.get("call_id") == call_id), None)
+        if idx is None:
+            idx = _first_active_pending_idx(pending)
+        if idx is not None:
+            meta = _normalize_subagent_meta(pending.pop(idx))
+            meta.setdefault("status", "active")
+            subagents[cid_l] = meta
+
+
+def _handle_post_tool_error(
+    payload: Dict[str, Any], state: Dict[str, Any], cb: Dict[str, Any], receipt: Dict[str, Any],
+    tool_name: str, args: Dict[str, Any], call_id: str, cmd: str, output_text: str, error_text: str,
+    is_verification_cmd: bool, caller_mode: Optional[str], failed_cohort_entries: List[Dict[str, Any]],
+    deferred_propagations: List[Dict[str, Any]],
+) -> None:
+    """Update rollback state, circuit breaker, and test receipt after a failing post-tool result."""
+    if tool_name == "swarm":
+        _rollback_swarm_call(state, args, call_id)
+    cohort_cands = _collect_invoke_cohort_candidates(payload, state, args, call_id, output_text, pre_popped_entries=failed_cohort_entries) if tool_name == "invoke_subagent" else []
+    if cohort_cands:
+        _apply_cohort_invoke_outcome(state, cb, cohort_cands, "failed", error_summary=error_text)
+    elif not (tool_name in {"run_command", "run_workflow"} and _is_sandbox_boundary_error(payload, error_text, output_text)):
+        _record_cb_failure(cb, tool_name, call_id, error_text)
+    if is_verification_cmd:
+        receipt["verified"], receipt["last_test_cmd"] = False, cmd
+        if not _is_root_orchestrator(payload, state) and caller_mode != "best_of_n":
+            deferred_propagations.append({"dirty": bool(receipt.get("dirty", False)), "verified": False, "last_test_cmd": cmd, "bump_epoch": False})
+
+
+def _handle_post_tool_success(
+    payload: Dict[str, Any], state: Dict[str, Any], cb: Dict[str, Any], receipt: Dict[str, Any],
+    tool_name: str, args: Dict[str, Any], call_id: str, cmd: str, cmd_parsed: Any, output_text: str,
+    is_verification_cmd: bool, caller_mode: Optional[str], swarm_action: str,
+    deferred_propagations: List[Dict[str, Any]],
+) -> None:
+    """Update cohort status, circuit breaker, subagent status, and verified receipt on success."""
+    if swarm_action == "add" and isinstance(sw := state.get("swarm_workers"), dict):
+        for wname in _swarm_target_names(sw, args, call_id):
+            if isinstance(sw.get(wname), dict):
+                sw[wname].pop("_prev_worker", None)
+    subagent_failed_status = bool(tool_name == "invoke_subagent" and re.search(r"(?m)^\s*STATUS:\s*(?:FAILED|BLOCKED)\b", output_text))
+    subagent_non_final = bool(tool_name == "invoke_subagent" and re.search(r"(?m)^\s*STATUS:\s*(?:BLOCKED|FAILED|NEEDS_REPLAN|CHECKPOINT)\b", output_text))
+    invoked_types = [str((it or {}).get("TypeName") or "").strip().lower() for it in _invoke_entries(args) if isinstance(it, dict)]
+    is_async_spawn_ack = bool(
+        tool_name == "invoke_subagent"
+        and re.search(r"Created the following subagents?\b", output_text)
+        and not re.search(r"(?m)^\s*STATUS:\s*COMPLETED\b", output_text)
+    )
+    cohort_cands = _collect_invoke_cohort_candidates(payload, state, args, call_id, output_text) if tool_name == "invoke_subagent" else []
+    is_non_git_cmd = False
+    if tool_name == "run_command" and not is_verification_cmd:
+        from guard.shell_tokens import _is_git_only_command
+        is_non_git_cmd = not _is_git_only_command(cmd, parsed=cmd_parsed)
+    if cohort_cands and subagent_failed_status:
+        _apply_cohort_invoke_outcome(state, cb, cohort_cands, "failed", error_summary="Best-of-N candidate reported STATUS: FAILED/BLOCKED")
+    elif cohort_cands and not subagent_non_final and not is_async_spawn_ack:
+        _apply_cohort_invoke_outcome(state, cb, cohort_cands, "succeeded")
+    elif (
+        (tool_name == "invoke_subagent" and not subagent_non_final and not is_async_spawn_ack)
+        or is_verification_cmd
+        or is_non_git_cmd
+        or tool_name == "run_workflow"
+        or swarm_action == "add"
+    ):
+        cb["failure_streak"], cb["tripped"] = 0, False
+
+    if tool_name == "invoke_subagent" and not is_async_spawn_ack:
+        _update_subagents_on_invoke(state, args, call_id, output_text, subagent_failed_status, subagent_non_final)
+
+    is_verification_subagent = (
+        tool_name == "invoke_subagent" and not subagent_non_final and not is_async_spawn_ack
+        and not cohort_cands and any(t not in READONLY_NON_VERIFICATION_TYPES for t in invoked_types)
+    )
+    if is_verification_cmd or (is_verification_subagent and receipt.get("dirty")):
+        receipt["dirty"], receipt["verified"], receipt["last_test_cmd"] = False, True, (cmd or "invoke_subagent")
+        if is_verification_cmd and not _is_root_orchestrator(payload, state) and caller_mode != "best_of_n":
+            deferred_propagations.append({"dirty": False, "verified": True, "last_test_cmd": cmd})
+
+
 def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
     _preclaim_subagent_meta(payload)
     deferred_propagations: List[Dict[str, Any]] = []
@@ -707,77 +797,19 @@ def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
             output_text = json.dumps(raw_out) if isinstance(raw_out, (dict, list)) else str(raw_out)
             error_text = _extract_tool_error(payload, tool_call, tool_name, output_text)
             if tool_name == "invoke_subagent" and not payload.get("error") and not error_text:
-                subagents = state.setdefault("subagents", {})
-                pending = state.get("pending_spawns") if isinstance(state.get("pending_spawns"), list) else []
-                parent_cid = str(payload.get("conversationId") or "").strip().lower()
-                for raw_cid in re.findall(r'"conversationId"\s*:\s*"([0-9a-f-]{36})"', output_text, re.I):
-                    cid_l = raw_cid.lower()
-                    if cid_l == parent_cid or cid_l in subagents:
-                        continue
-                    idx = next((i for i, p in enumerate(pending) if isinstance(p, dict) and p.get("status", "active") == "active" and call_id and p.get("call_id") == call_id), None)
-                    if idx is None:
-                        idx = _first_active_pending_idx(pending)
-                    if idx is not None:
-                        meta = _normalize_subagent_meta(pending.pop(idx))
-                        meta.setdefault("status", "active")
-                        subagents[cid_l] = meta
+                _claim_spawned_cids_from_output(payload, state, output_text, call_id)
             caller_mode = _current_subagent_meta(payload, state).get("mode")
             swarm_action = str(args.get("action") or "").strip().lower() if tool_name == "swarm" else ""
-
             if error_text:
-                if tool_name == "swarm":
-                    _rollback_swarm_call(state, args, call_id)
-                cohort_cands = _collect_invoke_cohort_candidates(payload, state, args, call_id, output_text, pre_popped_entries=failed_cohort_entries) if tool_name == "invoke_subagent" else []
-                if cohort_cands:
-                    _apply_cohort_invoke_outcome(state, cb, cohort_cands, "failed", error_summary=error_text)
-                elif not (tool_name in {"run_command", "run_workflow"} and _is_sandbox_boundary_error(payload, error_text, output_text)):
-                    _record_cb_failure(cb, tool_name, call_id, error_text)
-                if is_verification_cmd:
-                    receipt["verified"], receipt["last_test_cmd"] = False, cmd
-                    if not _is_root_orchestrator(payload, state) and caller_mode != "best_of_n":
-                        deferred_propagations.append({"dirty": bool(receipt.get("dirty", False)), "verified": False, "last_test_cmd": cmd, "bump_epoch": False})
+                _handle_post_tool_error(
+                    payload, state, cb, receipt, tool_name, args, call_id, cmd, output_text, error_text,
+                    is_verification_cmd, caller_mode, failed_cohort_entries, deferred_propagations,
+                )
             else:
-                if swarm_action == "add" and isinstance(sw := state.get("swarm_workers"), dict):
-                    for wname in _swarm_target_names(sw, args, call_id):
-                        if isinstance(sw.get(wname), dict):
-                            sw[wname].pop("_prev_worker", None)
-                subagent_failed_status = bool(tool_name == "invoke_subagent" and re.search(r"(?m)^\s*STATUS:\s*(?:FAILED|BLOCKED)\b", output_text))
-                subagent_non_final = bool(tool_name == "invoke_subagent" and re.search(r"(?m)^\s*STATUS:\s*(?:BLOCKED|FAILED|NEEDS_REPLAN|CHECKPOINT)\b", output_text))
-                invoked_types = [str((it or {}).get("TypeName") or "").strip().lower() for it in _invoke_entries(args) if isinstance(it, dict)]
-                is_async_spawn_ack = bool(
-                    tool_name == "invoke_subagent"
-                    and re.search(r"Created the following subagents?\b", output_text)
-                    and not re.search(r"(?m)^\s*STATUS:\s*COMPLETED\b", output_text)
+                _handle_post_tool_success(
+                    payload, state, cb, receipt, tool_name, args, call_id, cmd, cmd_parsed, output_text,
+                    is_verification_cmd, caller_mode, swarm_action, deferred_propagations,
                 )
-                cohort_cands = _collect_invoke_cohort_candidates(payload, state, args, call_id, output_text) if tool_name == "invoke_subagent" else []
-                is_non_git_cmd = False
-                if tool_name == "run_command" and not is_verification_cmd:
-                    from guard.shell_tokens import _is_git_only_command
-                    is_non_git_cmd = not _is_git_only_command(cmd, parsed=cmd_parsed)
-                if cohort_cands and subagent_failed_status:
-                    _apply_cohort_invoke_outcome(state, cb, cohort_cands, "failed", error_summary="Best-of-N candidate reported STATUS: FAILED/BLOCKED")
-                elif cohort_cands and not subagent_non_final and not is_async_spawn_ack:
-                    _apply_cohort_invoke_outcome(state, cb, cohort_cands, "succeeded")
-                elif (
-                    (tool_name == "invoke_subagent" and not subagent_non_final and not is_async_spawn_ack)
-                    or is_verification_cmd
-                    or is_non_git_cmd
-                    or tool_name == "run_workflow"
-                    or swarm_action == "add"
-                ):
-                    cb["failure_streak"], cb["tripped"] = 0, False
-
-                if tool_name == "invoke_subagent" and not is_async_spawn_ack:
-                    _update_subagents_on_invoke(state, args, call_id, output_text, subagent_failed_status, subagent_non_final)
-
-                is_verification_subagent = (
-                    tool_name == "invoke_subagent" and not subagent_non_final and not is_async_spawn_ack
-                    and not cohort_cands and any(t not in READONLY_NON_VERIFICATION_TYPES for t in invoked_types)
-                )
-                if is_verification_cmd or (is_verification_subagent and receipt.get("dirty")):
-                    receipt["dirty"], receipt["verified"], receipt["last_test_cmd"] = False, True, (cmd or "invoke_subagent")
-                    if is_verification_cmd and not _is_root_orchestrator(payload, state) and caller_mode != "best_of_n":
-                        deferred_propagations.append({"dirty": False, "verified": True, "last_test_cmd": cmd})
         _save_state(payload, state)
 
     for prop_kwargs in deferred_propagations:

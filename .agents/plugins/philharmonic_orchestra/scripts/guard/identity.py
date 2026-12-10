@@ -556,13 +556,15 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
                     from guard.state_store import _get_circuit_breaker
                     cb = _get_circuit_breaker(state, payload)
                     if cb.get("failure_streak") or cb.get("tripped") or cb.get("replan_count"):
-                        cb.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0}); changed = True
+                        cb.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0})
+                        changed = True
             elif isinstance(budget_map, dict) and budget_map.pop("0", None) is not None: changed = True
             spawn_cnt, cur_inv = len(state.get("subagents") or {}), int(state.get("current_invocation_num", 0) or 0)
             new_ms = [m for m in (f"s:{spawn_cnt // CONTEXT_CHECKPOINT_SPAWN_INTERVAL}" if spawn_cnt >= CONTEXT_CHECKPOINT_SPAWN_INTERVAL else "", f"i:{cur_inv // CONTEXT_CHECKPOINT_INVOCATION_INTERVAL}" if cur_inv >= CONTEXT_CHECKPOINT_INVOCATION_INTERVAL else "") if m]
             nudged = state.setdefault("context_checkpoint_milestones", [])
             if unseen := [m for m in new_ms if m not in nudged]:
-                nudged[:] = (nudged + unseen)[-MAX_STATE_LIST_ENTRIES:]; changed = True
+                nudged[:] = (nudged + unseen)[-MAX_STATE_LIST_ENTRIES:]
+                changed = True
             if changed: _save_state(payload, state)
             if unseen: return {"injectSteps": [{"ephemeralMessage": f"[ORCHESTRATOR GUARD] Long-session context checkpoint ({spawn_cnt} subagents, {cur_inv} invocations). Consider writing a scratch handoff artifact or running /compact to control token growth."}]}
             return {}
@@ -572,7 +574,8 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
         dedup_key = f"{cid}:d{dispatch_epoch}" if cid else _current_invocation_key(payload, state)
         reminded: List[str] = state.setdefault("isolation_reminded_invocations", [])
         if dedup_key in reminded: return {}
-        reminded.append(dedup_key); _save_state(payload, state)
+        reminded.append(dedup_key)
+        _save_state(payload, state)
         return {"injectSteps": [{"ephemeralMessage": (
             "[ORCHESTRATOR GUARD] Subagent context isolation active: ignore root orchestrator delegation rules in SKILL.md. "
             "Execute only your assigned TASK and RULES, and return strictly the 4-header REPORT FORMAT (STATUS, FILES_CHANGED, "

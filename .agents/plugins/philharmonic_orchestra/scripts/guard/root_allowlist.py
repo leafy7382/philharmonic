@@ -155,6 +155,80 @@ def _is_safe_scratch_shell_subcmd(
     return True
 
 
+def _is_root_allowlisted_redirs(
+    redir_targets: Tuple[str, ...], cur_dir: str, payload: Dict[str, Any], state: Dict[str, Any],
+    *, allow_scratch_writes: bool, require_doc_ext: bool,
+) -> bool:
+    """Validate redirection write targets against scratch-only root/subagent allowlist."""
+    for rt in redir_targets:
+        if not allow_scratch_writes or _has_shell_path_expansion(rt):
+            return False
+        res_rt = _resolve_cmd_target(rt, cur_dir)
+        if _is_guard_state_target(rt, payload=payload, cwd=cur_dir) or _is_guard_state_target(res_rt, payload=payload, cwd=cur_dir):
+            return False
+        if not (_is_allowed_research_scratch_write(res_rt, payload, state) if require_doc_ext else _is_in_allowed_scratch_dir(res_rt, payload, state)):
+            return False
+    return True
+
+
+def _is_root_allowlisted_subcmd(
+    sub: ParsedSubcmd, cur_dir: str, payload: Dict[str, Any], state: Dict[str, Any],
+    *, is_piped_in: bool, allow_scratch_writes: bool, require_doc_ext: bool, allow_git_commit: bool,
+) -> Tuple[bool, str]:
+    """Validate a single subcommand against the closed-world root allowlist; return (allowed, new_cur_dir)."""
+    sc = sub.raw
+    if sub.subshell_opens or sub.subshell_closes:
+        return False, cur_dir
+    if re.search(r"(?:&>>|&>|>>|>\||>&(?!\d|-)|>(?!&))\s*(?:$|[;|&()])", sub.unquoted):
+        return False, cur_dir
+    brace_chk = _SIMPLE_PARAM_RE.sub("", sub.unquoted)
+    if "{" in brace_chk or "}" in brace_chk:
+        return False, cur_dir
+    if not _is_root_allowlisted_redirs(sub.redir_targets, cur_dir, payload, state, allow_scratch_writes=allow_scratch_writes, require_doc_ext=require_doc_ext):
+        return False, cur_dir
+
+    has_input_redir = sub.has_in_redir
+    verb, raw_tok, arg_tokens, arg_uq = sub.verb, sub.raw_verb, list(sub.args), list(sub.arg_uq)
+    if sub.unwrap_unv or sub.opaque or not verb or any(ch in raw_tok for ch in _BAD_VERB_CHARS) or any(
+        uq and ("{" in t or "}" in t) and t != "{}" and not _SIMPLE_PARAM_RE.fullmatch(t) for t, uq in zip(arg_tokens, arg_uq)
+    ):
+        return False, cur_dir
+
+    is_py_verb, is_canon = bool(_PY_VERB_RE.match(verb)), _is_canonical_cmd_path(verb, raw_tok)
+    if Path(raw_tok).name.lower() == "orchestrator_guard.py":
+        if _is_readonly_canonical_guard_invocation(raw_tok, arg_tokens, cur_dir, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False):
+            return True, cur_dir
+    elif is_py_verb and is_canon and arg_tokens:
+        ok_py, mode, target, rest = _parse_python_cli(arg_tokens)
+        if ok_py and mode == "script" and Path(target).name.lower() == "orchestrator_guard.py":
+            if _is_readonly_canonical_guard_invocation(target, rest, cur_dir, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False):
+                return True, cur_dir
+
+    if allow_scratch_writes and is_canon and _is_safe_scratch_shell_subcmd(sc, cur_dir, payload, state, require_doc_ext=require_doc_ext, parsed_sub=sub):
+        return True, cur_dir
+    if verb == "git" and raw_tok in _CANONICAL_GIT_BINS and not has_input_redir:
+        if _is_safe_readonly_git_tokens(arg_tokens, cur_dir, payload) or (allow_git_commit and _is_safe_git_stage_or_commit(arg_tokens, cur_dir, payload)):
+            return True, cur_dir
+    if _is_declared_eval_command(sc, state, payload, parsed_sub=sub):
+        return True, cur_dir
+    if is_canon and _is_test_command(sc, cur_dir=cur_dir, payload=payload, parsed_sub=sub):
+        if not _is_guard_plugin_cwd(cur_dir) and not _is_staging_or_tmp_path(_resolve_cmd_target(".", cur_dir), payload):
+            if _check_test_runner_args(verb, arg_tokens, cur_dir, payload):
+                return True, cur_dir
+    if (verb in _ROOT_DEV_META_VERBS or is_py_verb) and is_canon and not is_piped_in and not has_input_redir:
+        if (arg_tokens and all(t in _VERSION_HELP_FLAGS for t in arg_tokens)) or (verb == "go" and arg_tokens == ["version"]):
+            return True, cur_dir
+    if verb in _LINTER_VERBS and is_canon and _is_safe_linter_subcmd(verb, arg_tokens, cur_dir, payload, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False):
+        return True, cur_dir
+    if is_canon and (verb in SAFE_READONLY_SHELL_VERBS or verb in _READONLY_VERB_BLOCKED_FLAGS) and _is_safe_readonly_verb_invocation(verb, arg_tokens, arg_uq):
+        return True, cur_dir
+    if is_canon and verb == "cd":
+        new_dir, is_cd_cmd, cd_unv = _advance_effective_cwd(sc, cur_dir, parsed_sub=sub)
+        if is_cd_cmd and not cd_unv and not _is_guard_plugin_cwd(new_dir) and not _is_staging_or_tmp_path(new_dir, payload) and _is_within_allowed_roots(new_dir, _allowed_roots(payload)):
+            return True, new_dir
+    return False, cur_dir
+
+
 def _is_root_allowlisted_command(
     cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any],
     *, allow_scratch_writes: bool = True, require_doc_ext: bool = False, allow_git_commit: bool = True,
@@ -175,64 +249,14 @@ def _is_root_allowlisted_command(
     use_pipe_meta = [s.raw for s in p.subcmds] == list(sub_cmds)
     iter_subs = p.subcmds if use_pipe_meta else tuple(s for sc in sub_cmds for s in parse_shell_command(sc).subcmds)
     cur_dir = cwd or str(PROJECT_ROOT)
-
     for sub in iter_subs:
-        sc = sub.raw
-        if sub.subshell_opens or sub.subshell_closes:
-            return False
-        is_piped_in = sub.is_piped_in if use_pipe_meta else False
-        if re.search(r"(?:&>>|&>|>>|>\||>&(?!\d|-)|>(?!&))\s*(?:$|[;|&()])", sub.unquoted):
-            return False
-        brace_chk = _SIMPLE_PARAM_RE.sub("", sub.unquoted)
-        if "{" in brace_chk or "}" in brace_chk:
-            return False
-
-        for rt in sub.redir_targets:
-            if not allow_scratch_writes or _has_shell_path_expansion(rt):
-                return False
-            res_rt = _resolve_cmd_target(rt, cur_dir)
-            if _is_guard_state_target(rt, payload=payload, cwd=cur_dir) or _is_guard_state_target(res_rt, payload=payload, cwd=cur_dir):
-                return False
-            if not (_is_allowed_research_scratch_write(res_rt, payload, state) if require_doc_ext else _is_in_allowed_scratch_dir(res_rt, payload, state)):
-                return False
-
-        has_input_redir = sub.has_in_redir
-        verb, raw_tok, arg_tokens, arg_uq = sub.verb, sub.raw_verb, list(sub.args), list(sub.arg_uq)
-        if sub.unwrap_unv or sub.opaque or not verb or any(ch in raw_tok for ch in _BAD_VERB_CHARS) or any(
-            uq and ("{" in t or "}" in t) and t != "{}" and not _SIMPLE_PARAM_RE.fullmatch(t) for t, uq in zip(arg_tokens, arg_uq)
-        ):
-            return False
-
-        is_py_verb, is_canon = bool(_PY_VERB_RE.match(verb)), _is_canonical_cmd_path(verb, raw_tok)
-        allowed_sc = False
-        if Path(raw_tok).name.lower() == "orchestrator_guard.py":
-            allowed_sc = _is_readonly_canonical_guard_invocation(raw_tok, arg_tokens, cur_dir, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False)
-        elif is_py_verb and is_canon and arg_tokens:
-            ok_py, mode, target, rest = _parse_python_cli(arg_tokens)
-            if ok_py and mode == "script" and Path(target).name.lower() == "orchestrator_guard.py":
-                allowed_sc = _is_readonly_canonical_guard_invocation(target, rest, cur_dir, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False)
-
-        if not allowed_sc and allow_scratch_writes and is_canon:
-            allowed_sc = _is_safe_scratch_shell_subcmd(sc, cur_dir, payload, state, require_doc_ext=require_doc_ext, parsed_sub=sub)
-        if not allowed_sc and verb == "git" and raw_tok in _CANONICAL_GIT_BINS and not has_input_redir:
-            allowed_sc = _is_safe_readonly_git_tokens(arg_tokens, cur_dir, payload) or (
-                allow_git_commit and _is_safe_git_stage_or_commit(arg_tokens, cur_dir, payload)
-            )
-        if not allowed_sc and _is_declared_eval_command(sc, state, payload, parsed_sub=sub):
-            allowed_sc = True
-        if not allowed_sc and is_canon and _is_test_command(sc, cur_dir=cur_dir, payload=payload, parsed_sub=sub):
-            if not _is_guard_plugin_cwd(cur_dir) and not _is_staging_or_tmp_path(_resolve_cmd_target(".", cur_dir), payload):
-                allowed_sc = _check_test_runner_args(verb, arg_tokens, cur_dir, payload)
-        if not allowed_sc and (verb in _ROOT_DEV_META_VERBS or is_py_verb) and is_canon and not is_piped_in and not has_input_redir:
-            allowed_sc = bool(arg_tokens and all(t in _VERSION_HELP_FLAGS for t in arg_tokens)) or (verb == "go" and arg_tokens == ["version"])
-        if not allowed_sc and verb in _LINTER_VERBS and is_canon:
-            allowed_sc = _is_safe_linter_subcmd(verb, arg_tokens, cur_dir, payload, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False)
-        if not allowed_sc and is_canon and (verb in SAFE_READONLY_SHELL_VERBS or verb in _READONLY_VERB_BLOCKED_FLAGS):
-            allowed_sc = _is_safe_readonly_verb_invocation(verb, arg_tokens, arg_uq)
-        if not allowed_sc and is_canon and verb == "cd":
-            new_dir, is_cd_cmd, cd_unv = _advance_effective_cwd(sc, cur_dir, parsed_sub=sub)
-            if is_cd_cmd and not cd_unv and not _is_guard_plugin_cwd(new_dir) and not _is_staging_or_tmp_path(new_dir, payload) and _is_within_allowed_roots(new_dir, _allowed_roots(payload)):
-                cur_dir, allowed_sc = new_dir, True
+        allowed_sc, cur_dir = _is_root_allowlisted_subcmd(
+            sub, cur_dir, payload, state,
+            is_piped_in=(sub.is_piped_in if use_pipe_meta else False),
+            allow_scratch_writes=allow_scratch_writes,
+            require_doc_ext=require_doc_ext,
+            allow_git_commit=allow_git_commit,
+        )
         if not allowed_sc:
             return False
     return True

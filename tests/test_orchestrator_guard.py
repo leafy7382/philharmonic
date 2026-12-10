@@ -3603,11 +3603,9 @@ class TestOrchestratorGuard(unittest.TestCase):
         self.assertLess(total_stmts, 7000)
         self.assertLess(total_nodes, 96000)
 
-        # Multi-statement semicolon-packing ratchet (tightened to 0 across all guard/*.py in Phase 5).
-        semi_ratchet = {"cli.py": 1, "identity.py": 3, "shell_targets.py": 13, "shell_tokens.py": 40, "state_store.py": 2}
+        # Forbid multi-statement semicolon packing across all guard/*.py modules.
         for fname, semi_cnt in semi_counts.items():
-            max_semi = semi_ratchet.get(fname, 0)
-            self.assertLessEqual(semi_cnt, max_semi, f"{fname} has {semi_cnt} semicolon-packed lines (limit {max_semi})")
+            self.assertEqual(semi_cnt, 0, f"{fname} has {semi_cnt} semicolon-packed lines (must be 0)")
 
     def test_root_safe_git_push_allowlist(self) -> None:
         root_p = self._brain_payload("root-git-push", lastUserInput="/philharmonic safe git push")
