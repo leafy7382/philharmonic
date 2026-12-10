@@ -11,9 +11,13 @@ STRICT_READONLY_SUBAGENT_TYPES = {"scout", "verifier", "reviewer", "judge"}
 HIGH_REASONING_READONLY_TYPES = {"verifier", "reviewer", "judge"}
 SCRATCH_ONLY_SUBAGENT_TYPES = {"research", "researcher", "council"}
 READONLY_NON_VERIFICATION_TYPES = {
-    "scout", "research", "researcher", "council", "verifier", "reviewer", "judge",
+    "scout", "explore", "search", "planner", "plan", "research", "researcher", "council",
 }
+RESEARCH_VERIFICATION_CANDIDATE_TYPES = frozenset({"research", "researcher"})
 ISOLATED_WORKSPACES = {"branch", "share"}
+VERDICT_CONTRACT_RE = re.compile(r"\bVERDICT\s*:", re.I)
+VERDICT_PASS_RE = re.compile(r"\bVERDICT\s*:\s*PASS\b", re.I)
+VERDICT_FAIL_RE = re.compile(r"\bVERDICT\s*:\s*(?:FAIL|FAILED|REJECT|REQUEST_CHANGES)\b", re.I)
 
 MUTATION_VERBS_RE = re.compile(
     r"\b(edit|modify|write|create|delete|remove|replace|patch|implement|refactor)\b",
@@ -213,6 +217,19 @@ def _count_early_test_returns(text: str, file_name: str = "") -> int:
             if indent >= body_indent and re.search(r"(?:^|[;:]\s*)return(?:\b|$)", stripped):
                 count += 1
     return count
+
+
+def _count_prompt_rules(prompt_text: str) -> int:
+    """Count numbered rules in a subagent prompt."""
+    return len(NUMBERED_RULE_RE.findall(prompt_text)) if prompt_text else 0
+
+
+def _is_simple_readonly_prompt(prompt_text: str) -> bool:
+    """Return True if a prompt has <= 3 numbered rules and no mutation verbs."""
+    if not prompt_text:
+        return True
+    cleaned = re.sub(r"(?im)^\s*(?:\d+[.)]\s*)?do\s+not\s+.*$", "", prompt_text)
+    return not MUTATION_VERBS_RE.search(cleaned) and _count_prompt_rules(prompt_text) <= 3
 
 
 def _extract_call_id(payload: Dict[str, Any]) -> str:

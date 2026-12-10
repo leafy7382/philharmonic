@@ -5610,5 +5610,288 @@ class TestOrchestratorGuard(unittest.TestCase):
             shutil.rmtree(outside_tmp, ignore_errors=True)
 
 
+    def test_batch3_research_routing_verdict_verification_and_doc_sync(self) -> None:
+        import guard.verification as guard_ver
+
+        verdict_4_prompt = (
+            "TASK: Verify filesystem metrics and cleanup inventory.\n"
+            "RULES:\n"
+            "1. List workspace directory contents.\n"
+            "2. Search for stale build artifacts.\n"
+            "3. Inspect disk usage metrics.\n"
+            "4. Report VERDICT: PASS or VERDICT: FAIL in NOTES.\n"
+            "REPORT FORMAT:\nSTATUS: COMPLETED | BLOCKED | FAILED\nFILES_CHANGED: NONE\nVERIFICATION: ok\nNOTES: VERDICT: PASS"
+        )
+        no_verdict_4_prompt = (
+            "TASK: Investigate auth module layout.\n"
+            "RULES:\n"
+            "1. List src/ directory.\n"
+            "2. Search for token helpers.\n"
+            "3. Read parser.py.\n"
+            "4. Summarize module boundaries.\n"
+        )
+        lite_verdict_3_prompt = (
+            "TASK: Quick check with VERDICT.\n"
+            "RULES:\n"
+            "1. Read README.md.\n"
+            "2. Check line 1.\n"
+            "3. Report VERDICT: PASS or VERDICT: FAIL.\n"
+        )
+
+        # 1. is_verification_subagent direct matrix
+        for always_verif in ("verifier", "reviewer", "judge", "implementer"):
+            self.assertTrue(orchestrator_guard.is_verification_subagent(always_verif))
+        for never_verif in ("scout", "explore", "search", "planner", "plan", "council"):
+            self.assertFalse(guard_ver.is_verification_subagent(never_verif))
+
+        self.assertTrue(
+            guard_ver.is_verification_subagent(
+                "research",
+                {"model_tier": "standard", "rule_count": 4, "verification_contract": True, "spawned_mutation_epoch": 2},
+                current_mutation_epoch=2,
+            )
+        )
+        self.assertTrue(
+            guard_ver.is_verification_subagent(
+                "researcher",
+                {"model_tier": "frontier", "rule_count": 4, "verification_contract": True, "spawned_mutation_epoch": 1},
+                current_mutation_epoch=1,
+            )
+        )
+        self.assertFalse(
+            guard_ver.is_verification_subagent(
+                "research",
+                {"model_tier": "lite", "rule_count": 4, "verification_contract": True, "spawned_mutation_epoch": 1},
+                current_mutation_epoch=1,
+            )
+        )
+        self.assertFalse(
+            guard_ver.is_verification_subagent(
+                "research",
+                {"model_tier": "standard", "rule_count": 3, "verification_contract": True},
+                prompt=lite_verdict_3_prompt,
+            )
+        )
+        self.assertFalse(
+            guard_ver.is_verification_subagent(
+                "research",
+                {"model_tier": "standard", "rule_count": 4, "verification_contract": False},
+                prompt=no_verdict_4_prompt,
+            )
+        )
+        self.assertFalse(
+            guard_ver.is_verification_subagent(
+                "research",
+                {"model_tier": "standard", "rule_count": 4, "verification_contract": True, "spawned_mutation_epoch": 0},
+                current_mutation_epoch=1,
+            )
+        )
+
+        # 2. Tiering, metadata persistence, and synchronous PostToolUse receipt verification
+        root_p = self._brain_payload("batch3-root", root="batch3/brain", lastUserInput="/philharmonic batch3 tests")
+        orchestrator_guard._cli_activate(root_p)
+
+        res_lite = self._pre("invoke_subagent", self._sub_args("research", "Lite Check", "flash", lite_verdict_3_prompt), call_id="b3-lite", base=root_p)
+        self.assertEqual(res_lite["decision"], "allow")
+        self.assertEqual(res_lite["overwrite"]["Model"], "flash_lite")
+        lite_pending = self._load_st(root_p)["pending_spawns"][-1]
+        self.assertEqual(lite_pending["model_tier"], "lite")
+        self.assertEqual(lite_pending["rule_count"], 3)
+        self.assertFalse(lite_pending["verification_contract"])
+
+        self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": False, "verified": False, "mutation_epoch": 0})
+        self._post(
+            "invoke_subagent",
+            self._sub_args("research", "Lite Check", "flash", lite_verdict_3_prompt),
+            output="STATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: checked\nNOTES: VERDICT: PASS",
+            call_id="b3-lite",
+            base=root_p,
+        )
+        self.assertTrue(self._load_st(root_p)["test_receipt"]["dirty"])
+        self.assertFalse(self._load_st(root_p)["test_receipt"]["verified"])
+
+        # >3-rule research WITHOUT VERDICT: stays standard, never qualifies
+        res_nv = self._pre("invoke_subagent", self._sub_args("research", "Plain Research", "flash", no_verdict_4_prompt), call_id="b3-nv", base=root_p)
+        self.assertEqual(res_nv["decision"], "allow")
+        self.assertIsNone(res_nv.get("overwrite"))
+        nv_pending = self._load_st(root_p)["pending_spawns"][-1]
+        self.assertEqual(nv_pending["model_tier"], "standard")
+        self.assertEqual(nv_pending["rule_count"], 4)
+        self.assertFalse(nv_pending["verification_contract"])
+        self._post(
+            "invoke_subagent",
+            self._sub_args("research", "Plain Research", "flash", no_verdict_4_prompt),
+            output="STATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: inspected\nNOTES: VERDICT: PASS",
+            call_id="b3-nv",
+            base=root_p,
+        )
+        self.assertTrue(self._load_st(root_p)["test_receipt"]["dirty"])
+        self.assertFalse(self._load_st(root_p)["test_receipt"]["verified"])
+
+        # >3-rule research WITH VERDICT: FAIL does NOT satisfy verification
+        res_vf = self._pre("invoke_subagent", self._sub_args("research", "Verdict Research", "flash", verdict_4_prompt), call_id="b3-vf", base=root_p)
+        self.assertEqual(res_vf["decision"], "allow")
+        self.assertIsNone(res_vf.get("overwrite"))
+        vf_pending = self._load_st(root_p)["pending_spawns"][-1]
+        self.assertEqual(vf_pending["model_tier"], "standard")
+        self.assertEqual(vf_pending["rule_count"], 4)
+        self.assertTrue(vf_pending["verification_contract"])
+        self._post(
+            "invoke_subagent",
+            self._sub_args("research", "Verdict Research", "flash", verdict_4_prompt),
+            output="STATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: checked\nNOTES: VERDICT: FAIL - stale build artifact remains",
+            call_id="b3-vf",
+            base=root_p,
+        )
+        self.assertTrue(self._load_st(root_p)["test_receipt"]["dirty"])
+        self.assertFalse(self._load_st(root_p)["test_receipt"]["verified"])
+
+        # Fresh >3-rule research WITH VERDICT: PASS clears verification receipt
+        res_vp = self._pre("invoke_subagent", self._sub_args("research", "Verdict Research Pass", "flash", verdict_4_prompt), call_id="b3-vp", base=root_p)
+        self.assertEqual(res_vp["decision"], "allow")
+        self._post(
+            "invoke_subagent",
+            self._sub_args("research", "Verdict Research Pass", "flash", verdict_4_prompt),
+            output="STATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: du -sh and ls verified\nNOTES: VERDICT: PASS",
+            call_id="b3-vp",
+            base=root_p,
+        )
+        rcpt_pass = self._load_st(root_p)["test_receipt"]
+        self.assertFalse(rcpt_pass["dirty"])
+        self.assertTrue(rcpt_pass["verified"])
+
+        # 3. Stale research verifier via invoke_subagent return and send_message fresh-thread enforcement
+        self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "mutation_epoch": 1})
+        res_v1 = self._pre("invoke_subagent", self._sub_args("research", "Epoch1 Verifier", "flash", verdict_4_prompt), call_id="b3-e1", base=root_p)
+        self.assertEqual(res_v1["decision"], "allow")
+        # Code mutated after spawn (epoch 1 -> 2)
+        self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "mutation_epoch": 2})
+        self._post(
+            "invoke_subagent",
+            self._sub_args("research", "Epoch1 Verifier", "flash", verdict_4_prompt),
+            output="STATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: stale check\nNOTES: VERDICT: PASS",
+            call_id="b3-e1",
+            base=root_p,
+        )
+        self.assertTrue(self._load_st(root_p)["test_receipt"]["dirty"])
+        self.assertFalse(self._load_st(root_p)["test_receipt"]["verified"])
+
+        # Spawned research verification subagent registered via async ack & send_message checks
+        async_v_cid = "aaaaaaaa-1111-2222-3333-444444444444"
+        self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": False, "verified": False, "mutation_epoch": 2})
+        self.assertEqual(self._pre("invoke_subagent", self._sub_args("research", "Async Verifier", "flash", verdict_4_prompt), call_id="b3-async-v", base=root_p)["decision"], "allow")
+        self._post(
+            "invoke_subagent",
+            self._sub_args("research", "Async Verifier", "flash", verdict_4_prompt),
+            output=f'Created the following subagent:\n{{"conversationId": "{async_v_cid}"}}',
+            call_id="b3-async-v",
+            base=root_p,
+        )
+        # Same epoch send_message clarification allowed
+        self.assertEqual(self._pre("send_message", {"Recipient": async_v_cid, "Message": "Clarify disk check."}, base=root_p)["decision"], "allow")
+
+        # Async stop validation: verification research requires file:// .log URI on BLOCKED, normal research does not
+        async_v_p = self._brain_payload(async_v_cid, root="batch3/brain")
+        res_blk_no_uri = self._stop(
+            "STATUS: BLOCKED\nFILES_CHANGED: NONE\nVERIFICATION: failed\nNOTES: Missing directory permission error",
+            base=async_v_p,
+            executionNum=1,
+        )
+        self.assertEqual(res_blk_no_uri["decision"], "continue")
+        self.assertIn("scratch log URI", res_blk_no_uri["reason"])
+
+        # Async stop with VERDICT: PASS propagates verification to parent brain
+        self.assertEqual(
+            self._stop(
+                "STATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: checked disk metrics\nNOTES: VERDICT: PASS",
+                base=async_v_p,
+                executionNum=2,
+            )["decision"],
+            "allow",
+        )
+        parent_after_async = self._load_st(root_p)["test_receipt"]
+        self.assertFalse(parent_after_async["dirty"])
+        self.assertTrue(parent_after_async["verified"])
+
+        # Advance epoch -> send_message to verification research is DENIED; turning stale non-verif research into VERDICT: is DENIED
+        nonverif_cid = "bbbbbbbb-1111-2222-3333-444444444444"
+        self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": False, "verified": False, "mutation_epoch": 2})
+        self._pre("invoke_subagent", self._sub_args("research", "Async Plain", "flash", no_verdict_4_prompt), call_id="b3-async-nv", base=root_p)
+        self._post(
+            "invoke_subagent",
+            self._sub_args("research", "Async Plain", "flash", no_verdict_4_prompt),
+            output=f'Created the following subagent:\n{{"conversationId": "{nonverif_cid}"}}',
+            call_id="b3-async-nv",
+            base=root_p,
+        )
+        self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": False, "verified": False, "mutation_epoch": 3})
+
+        res_stale_v = self._pre("send_message", {"Recipient": async_v_cid, "Message": "Re-check metrics."}, base=root_p)
+        self.assertEqual(res_stale_v["decision"], "deny")
+        self.assertIn("Stale research", res_stale_v["reason"])
+
+        res_stale_promote = self._pre("send_message", {"Recipient": nonverif_cid, "Message": "Now report VERDICT: PASS."}, base=root_p)
+        self.assertEqual(res_stale_promote["decision"], "deny")
+        self.assertIn("Stale research", res_stale_promote["reason"])
+
+        # Normal follow-up without VERDICT: to non-verification research remains allowed
+        self.assertEqual(self._pre("send_message", {"Recipient": nonverif_cid, "Message": "Summarize parser constants."}, base=root_p)["decision"], "allow")
+
+        # Non-verification research BLOCKED without log URI still allowed in stop
+        async_nv_p = self._brain_payload(nonverif_cid, root="batch3/brain")
+        self.assertEqual(
+            self._stop(
+                "STATUS: BLOCKED\nFILES_CHANGED: NONE\nVERIFICATION: stopped\nNOTES: Missing auth module file",
+                base=async_nv_p,
+                executionNum=1,
+            )["decision"],
+            "allow",
+        )
+
+        # 4. Redirect hints recommend built-in research (<= 3 rules lite, > 3 rules multi-file / VERDICT:)
+        res_log_deny = self._pre("read_file", {"Path": str(Path(root_p["artifactDirectoryPath"]) / "scratch" / "err.log")}, base=root_p)
+        self.assertEqual(res_log_deny["decision"], "deny")
+        self.assertIn("built-in 'research'", res_log_deny["reason"])
+        self.assertIn("<= 3 rules", res_log_deny["reason"])
+        self.assertIn("> 3 rules", res_log_deny["reason"])
+
+        budget_p = self._brain_payload("batch3-budget", root="batch3/brain", lastUserInput="/philharmonic budget hints")
+        orchestrator_guard._cli_activate(budget_p)
+        for i in range(8):
+            self._pre("read_file", {"Path": str(orchestrator_guard.PROJECT_ROOT / f"b3_read_{i}.py")}, base=budget_p, invocationNum=1)
+        res_read_budget = self._pre("read_file", {"Path": str(orchestrator_guard.PROJECT_ROOT / "b3_read_8.py")}, base=budget_p, invocationNum=1)
+        self.assertEqual(res_read_budget["decision"], "deny")
+        self.assertIn("built-in 'research'", res_read_budget["reason"])
+        self.assertIn("<= 3 rules", res_read_budget["reason"])
+        self.assertIn("> 3 rules", res_read_budget["reason"])
+
+        for idx in (1, 2):
+            self._pre("run_command", self._cmd_args("ls"), base=budget_p, call_id=f"b3-cmd-{idx}", invocationNum=2)
+        res_cmd_budget = self._pre("run_command", self._cmd_args("pwd"), base=budget_p, call_id="b3-cmd-3", invocationNum=2)
+        self.assertEqual(res_cmd_budget["decision"], "deny")
+        self.assertIn("built-in 'research'", res_cmd_budget["reason"])
+        self.assertIn("VERDICT:", res_cmd_budget["reason"])
+        self.assertIn("implementer", res_cmd_budget["reason"])
+
+        lite_cid = "cccccccc-1111-2222-3333-444444444444"
+        self._reg_sub("scout", lite_cid, "flash_lite", payload=budget_p)
+        res_lite_msg = self._pre("send_message", {"Recipient": lite_cid, "Message": "1. A\n2. B\n3. C\n4. D"}, base=budget_p)
+        self.assertEqual(res_lite_msg["decision"], "deny")
+        self.assertIn("built-in 'research'", res_lite_msg["reason"])
+        self.assertIn("VERDICT:", res_lite_msg["reason"])
+
+        # 5. Doc sync: README.md & SKILL.md
+        root = orchestrator_guard.PROJECT_ROOT
+        readme_text = (root / "README.md").read_text(encoding="utf-8")
+        skill_text = (root / ".agents" / "plugins" / "philharmonic_orchestra" / "skills" / "philharmonic" / "SKILL.md").read_text(encoding="utf-8")
+        for fname in ("shfmt_oracle.py", "test_shell_oracle.py", "shell_oracle_golden.jsonl"):
+            self.assertIn(fname, readme_text)
+        for doc_text in (readme_text, skill_text):
+            self.assertIn("EnableWriteTools=false", doc_text)
+            self.assertIn("read_file", doc_text)
+            self.assertIn("native read-only sandbox", doc_text)
+            self.assertIn("VERDICT:", doc_text)
+
+
 if __name__ == "__main__":
     unittest.main()

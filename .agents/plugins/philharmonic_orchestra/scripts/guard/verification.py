@@ -8,13 +8,16 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from guard.constants import (
-    ASSERTION_RE, DOC_EXTENSIONS, ISOLATED_WORKSPACES, MAX_CONSECUTIVE_FAILURES,
-    MAX_CONSECUTIVE_STOP_BLOCKS, MAX_REPORT_BULLET_LINES, MAX_STATE_LIST_ENTRIES,
-    MAX_SUBAGENT_REPORT_CHARS, PROJECT_ROOT, READONLY_NON_VERIFICATION_TYPES,
-    REPORT_BULLET_RE, REPORT_LINE_PATTERNS, REPORT_LOG_URI_RE,
+    ASSERTION_RE, DOC_EXTENSIONS, HIGH_REASONING_READONLY_TYPES, ISOLATED_WORKSPACES,
+    MAX_CONSECUTIVE_FAILURES, MAX_CONSECUTIVE_STOP_BLOCKS, MAX_REPORT_BULLET_LINES,
+    MAX_STATE_LIST_ENTRIES, MAX_SUBAGENT_REPORT_CHARS, PROJECT_ROOT,
+    READONLY_NON_VERIFICATION_TYPES, REPORT_BULLET_RE, REPORT_LINE_PATTERNS,
+    REPORT_LOG_URI_RE, RESEARCH_VERIFICATION_CANDIDATE_TYPES,
     SCOUT_COMPACT_LINE_PATTERNS, SUBAGENT_SPAWN_RE, TAMPER_SKIP_RE, TEST_DEF_RE,
-    TEST_FILE_RE, TRIVIAL_ASSERT_RE, UUID_RE,
-    _count_early_test_returns, _extract_call_id, _is_sandbox_boundary_error, _strip_comments,
+    TEST_FILE_RE, TRIVIAL_ASSERT_RE, UUID_RE, VERDICT_CONTRACT_RE,
+    VERDICT_FAIL_RE, VERDICT_PASS_RE, _count_early_test_returns,
+    _count_prompt_rules, _extract_call_id, _is_sandbox_boundary_error,
+    _is_simple_readonly_prompt, _strip_comments,
 )
 from guard.identity import (
     _apply_cohort_outcome, _brain_dir_from_artifact, _first_active_pending_idx,
@@ -28,6 +31,51 @@ from guard.state_store import (
     _current_invocation_key, _get_circuit_breaker, _get_test_receipt,
     _has_other_locked_path, _load_state, _save_state, state_transaction,
 )
+
+
+def is_verification_subagent(
+    sub_type: str,
+    meta: Optional[Dict[str, Any]] = None,
+    *,
+    prompt: str = "",
+    model_tier: str = "",
+    current_mutation_epoch: Optional[int] = None,
+) -> bool:
+    """Return True if a subagent role/metadata qualifies as a verification subagent."""
+    t = (sub_type or "").strip().lower()
+    if t not in READONLY_NON_VERIFICATION_TYPES:
+        return True
+    if t not in RESEARCH_VERIFICATION_CANDIDATE_TYPES:
+        return False
+    eff_meta = meta if isinstance(meta, dict) else {}
+    eff_tier = str(eff_meta.get("model_tier") or model_tier or "").strip().lower()
+    if eff_tier not in {"", "lite", "standard", "frontier", "inherit"}:
+        from guard.model_tiers import infer_subagent_tier
+        eff_tier = infer_subagent_tier(eff_tier, t)
+    if not eff_tier and eff_meta.get("model"):
+        from guard.model_tiers import infer_subagent_tier
+        eff_tier = infer_subagent_tier(eff_meta.get("model"), t)
+    if eff_tier == "lite":
+        return False
+    raw_rules = eff_meta.get("rule_count")
+    rule_count = (
+        int(raw_rules)
+        if raw_rules is not None and not isinstance(raw_rules, bool)
+        else (_count_prompt_rules(prompt) if prompt else None)
+    )
+    if (rule_count is not None and rule_count <= 3) or (prompt and _is_simple_readonly_prompt(prompt)):
+        return False
+    raw_contract = eff_meta.get("verification_contract")
+    has_contract = raw_contract if raw_contract is not None else bool(prompt and VERDICT_CONTRACT_RE.search(prompt))
+    if not has_contract:
+        return False
+    if current_mutation_epoch is not None and eff_meta.get("spawned_mutation_epoch") is not None:
+        try:
+            if int(eff_meta["spawned_mutation_epoch"]) < int(current_mutation_epoch):
+                return False
+        except (ValueError, TypeError):
+            return False
+    return True
 
 
 def _is_test_file(path_str: str) -> bool:
@@ -476,6 +524,7 @@ def _propagate_receipt_to_parent_brain(
     bump_epoch: bool = True,
     code_dirty: Optional[bool] = None,
     is_deletion_eval: bool = False,
+    require_fresh_research: Optional[Tuple[str, Dict[str, Any]]] = None,
 ) -> None:
     """Propagate subagent workspace code mutation / test verification receipts to parent brain state."""
     resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
@@ -497,6 +546,11 @@ def _propagate_receipt_to_parent_brain(
                 if (bool(cid and cid in sib_subagents) or bool(parent_cid and (root_cid == parent_cid or dir_name == parent_cid))) and _workspaces_compatible(payload, sib_data):
                     parent_receipt = _get_test_receipt(sib_data)
                     parent_prev_code = bool(parent_receipt.get("code_dirty", parent_receipt.get("dirty", False)))
+                    if require_fresh_research is not None:
+                        parent_epoch = int(parent_receipt.get("mutation_epoch", 0) or 0)
+                        r_type, r_meta = require_fresh_research
+                        if not parent_receipt.get("dirty") or not is_verification_subagent(r_type, r_meta, current_mutation_epoch=parent_epoch):
+                            continue
                     if verified and is_deletion_eval and parent_prev_code:
                         continue
                     eff_code_dirty = bool(dirty) if code_dirty is None else bool(code_dirty)
@@ -720,6 +774,45 @@ def _handle_post_tool_error(
             })
 
 
+def _invoked_subagent_qualifies_for_receipt(
+    state: Dict[str, Any], args: Dict[str, Any], call_id: str, output_text: str, receipt: Dict[str, Any]
+) -> bool:
+    """Return True if a completed non-cohort invoke_subagent call qualifies to satisfy a dirty receipt."""
+    if VERDICT_FAIL_RE.search(output_text or ""):
+        return False
+    matched_cids = set(_extract_matched_cids(output_text))
+    cur_epoch = int(receipt.get("mutation_epoch", 0) or 0)
+    sub_metas = [
+        m for cid, m in (state.get("subagents") or {}).items()
+        if isinstance(m, dict) and (cid.lower() in matched_cids or (call_id and m.get("call_id") == call_id))
+    ]
+    pending_all = [p for p in (state.get("pending_spawns") or []) if isinstance(p, dict)]
+    if call_id:
+        pend_metas = [p for p in pending_all if p.get("call_id") == call_id]
+    else:
+        entries, expected_specs = _extract_expected_cohort_specs(args)
+        pend_metas = _match_pending_spawns_two_pass(pending_all, entries, expected_specs, allow_type_fallback=True)
+    cand_pairs: List[Tuple[str, Optional[Dict[str, Any]], str, str]] = []
+    for idx, item in enumerate(_invoke_entries(args)):
+        it = item if isinstance(item, dict) else {}
+        meta = sub_metas[idx] if idx < len(sub_metas) else (pend_metas[idx] if idx < len(pend_metas) else None)
+        t = str(it.get("TypeName") or (meta or {}).get("type_name") or (meta or {}).get("type") or "").strip().lower()
+        cand_pairs.append((t, meta, str(it.get("Prompt") or ""), str(it.get("Model") or "").strip()))
+    has_verdict_pass = bool(VERDICT_PASS_RE.search(output_text or ""))
+    for t, meta, prompt_text, raw_model in cand_pairs:
+        if t in HIGH_REASONING_READONLY_TYPES:
+            continue
+        eff_tier = ""
+        if not (isinstance(meta, dict) and meta.get("model_tier")) and raw_model:
+            from guard.model_tiers import infer_subagent_tier
+            eff_tier = infer_subagent_tier(raw_model, t)
+        if is_verification_subagent(t, meta, prompt=prompt_text, model_tier=eff_tier, current_mutation_epoch=cur_epoch):
+            if t in RESEARCH_VERIFICATION_CANDIDATE_TYPES and not has_verdict_pass:
+                continue
+            return True
+    return False
+
+
 def _handle_post_tool_success(
     payload: Dict[str, Any], state: Dict[str, Any], cb: Dict[str, Any], receipt: Dict[str, Any],
     tool_name: str, args: Dict[str, Any], call_id: str, cmd: str, cmd_parsed: Any, output_text: str,
@@ -734,7 +827,6 @@ def _handle_post_tool_success(
                 sw[wname].pop("_prev_worker", None)
     subagent_failed_status = bool(tool_name == "invoke_subagent" and re.search(r"(?m)^\s*STATUS:\s*(?:FAILED|BLOCKED)\b", output_text))
     subagent_non_final = bool(tool_name == "invoke_subagent" and re.search(r"(?m)^\s*STATUS:\s*(?:BLOCKED|FAILED|NEEDS_REPLAN|CHECKPOINT)\b", output_text))
-    invoked_types = [str((it or {}).get("TypeName") or "").strip().lower() for it in _invoke_entries(args) if isinstance(it, dict)]
     is_async_spawn_ack = bool(
         tool_name == "invoke_subagent"
         and re.search(r"Created the following subagents?\b", output_text)
@@ -758,15 +850,18 @@ def _handle_post_tool_success(
     ):
         cb["failure_streak"], cb["tripped"] = 0, False
 
+    qualifies_verification_subagent = (
+        tool_name == "invoke_subagent"
+        and not subagent_non_final
+        and not is_async_spawn_ack
+        and not cohort_cands
+        and _invoked_subagent_qualifies_for_receipt(state, args, call_id, output_text, receipt)
+    )
     if tool_name == "invoke_subagent" and not is_async_spawn_ack:
         _update_subagents_on_invoke(state, args, call_id, output_text, subagent_failed_status, subagent_non_final)
 
-    is_verification_subagent = (
-        tool_name == "invoke_subagent" and not subagent_non_final and not is_async_spawn_ack
-        and not cohort_cands and any(t not in READONLY_NON_VERIFICATION_TYPES for t in invoked_types)
-    )
     is_code_dirty = bool(receipt.get("code_dirty", receipt.get("dirty", False)))
-    if (is_verification_cmd and not (is_deletion_eval_cmd and is_code_dirty)) or (is_verification_subagent and receipt.get("dirty")):
+    if (is_verification_cmd and not (is_deletion_eval_cmd and is_code_dirty)) or (qualifies_verification_subagent and receipt.get("dirty")):
         receipt["dirty"], receipt["code_dirty"], receipt["verified"], receipt["last_test_cmd"] = False, False, True, (cmd or "invoke_subagent")
         if is_verification_cmd and not _is_root_orchestrator(payload, state) and caller_mode != "best_of_n":
             deferred_propagations.append({
@@ -998,6 +1093,7 @@ def _finalize_subagent_stop_sync(
     force_failed: bool = False,
     abnormal_reason: str = "",
     update_local: bool = True,
+    propagate_research_meta: Optional[Tuple[str, Dict[str, Any]]] = None,
 ) -> None:
     """Sync subagent completion and Best-of-N cohort outcome into parent brain state."""
     cid = str(payload.get("conversationId") or "").strip().lower()
@@ -1011,6 +1107,11 @@ def _finalize_subagent_stop_sync(
         cand_key, cohort_id, outcome, err_summary = cohort_info
         _record_cohort_outcome_in_parent_brain(
             payload, state, cand_key, cohort_id, outcome, error_summary=err_summary, update_local=update_local
+        )
+    if propagate_research_meta is not None:
+        _propagate_receipt_to_parent_brain(
+            payload, dirty=False, verified=True, last_test_cmd="invoke_subagent",
+            bump_epoch=False, require_fresh_research=propagate_research_meta,
         )
 
 
@@ -1080,10 +1181,18 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return {"decision": "continue", "reason": f"[ORCHESTRATOR GUARD] Uncleaned isolated swarm worktrees remain ({', '.join(active_swarm)}). Merge/discard changes and call swarm(action='kill') before finishing."}
 
             stop_cid = str(payload.get("conversationId") or "").strip().lower()
-            if not _is_root_orchestrator(payload, state):
+            is_subagent = _is_known_subagent(payload, state)
+            sub_type = _get_subagent_type(payload, state) if is_subagent else ""
+            sub_meta = _current_subagent_meta(payload, state) if is_subagent else {}
+            last_msg = _extract_last_model_response(payload)
+            if is_subagent:
                 sent_key = f"sent:{payload.get('conversationId', '')}:{payload.get('executionNum', 0)}"
-                if sent_key not in state.setdefault("stop_reminded_executions", []) and (last_msg := _extract_last_model_response(payload)) is not None:
-                    report_err = validate_subagent_report(last_msg, is_scout=_is_scout_subagent(payload, state), is_readonly_or_scratch=(_get_subagent_type(payload, state) in READONLY_NON_VERIFICATION_TYPES))
+                if sent_key not in state.setdefault("stop_reminded_executions", []) and last_msg is not None:
+                    report_err = validate_subagent_report(
+                        last_msg,
+                        is_scout=_is_scout_subagent(payload, state),
+                        is_readonly_or_scratch=not is_verification_subagent(sub_type, sub_meta),
+                    )
                     if report_err and _record_stop_reminder(state, payload, "report", cap_key=f"report:{stop_cid}:{_current_invocation_key(payload, state)}"):
                         return {
                             "decision": "continue",
@@ -1096,7 +1205,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
                         }
 
             if _get_circuit_breaker(state, payload).get("tripped"):
-                if _is_known_subagent(payload, state):
+                if is_subagent:
                     if not _apply_local_subagent_stop_update(payload, state, cb_tripped=True)[1]:
                         state_saved, deferred_stop_params, state_snapshot = True, {"cb_tripped": True}, dict(state)
                 else:
@@ -1116,13 +1225,32 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
                     receipt["audited_epoch"] = cur_epoch
                     _save_state(payload, state)
                     state_saved = True
+                status_m = re.search(r"(?m)^\s*STATUS:\s*([A-Za-z_]+)\b", last_msg or "")
+                research_verdict_passed = bool(
+                    is_subagent
+                    and sub_type in RESEARCH_VERIFICATION_CANDIDATE_TYPES
+                    and status_m
+                    and status_m.group(1).upper() == "COMPLETED"
+                    and VERDICT_PASS_RE.search(last_msg or "")
+                    and not VERDICT_FAIL_RE.search(last_msg or "")
+                    and is_verification_subagent(sub_type, sub_meta)
+                )
+                if research_verdict_passed and receipt.get("dirty") and is_verification_subagent(sub_type, sub_meta, current_mutation_epoch=cur_epoch):
+                    receipt["dirty"], receipt["code_dirty"], receipt["verified"], receipt["last_test_cmd"] = False, False, True, "invoke_subagent"
+                    _save_state(payload, state)
+                    state_saved = True
                 if receipt.get("dirty") and not receipt.get("verified") and _record_stop_reminder(state, payload, "receipt", cap_key=f"receipt:{stop_cid}:{cur_epoch}"):
                     last_file = Path(receipt.get("last_mutated_file") or "workspace").name
                     return {"decision": "continue", "reason": f"[ORCHESTRATOR GUARD] Empirical test receipt missing: code file '{last_file}' was modified without a subsequent passing test run recorded in PostToolUse. Run the test suite to verify changes before finishing."}
 
-                if _is_known_subagent(payload, state):
+                if is_subagent:
                     if not _apply_local_subagent_stop_update(payload, state, cb_tripped=False)[1]:
-                        state_saved, deferred_stop_params, state_snapshot = True, {"cb_tripped": False}, dict(state)
+                        state_saved = True
+                        deferred_stop_params = {
+                            "cb_tripped": False,
+                            "propagate_research_meta": ((sub_type, dict(sub_meta)) if research_verdict_passed else None),
+                        }
+                        state_snapshot = dict(state)
                 elif payload.get("fullyIdle") is True and state.get("plan_execute_phase") and not _has_active_subagents(state):
                     state["plan_execute_turn_finished"] = True
                     _save_state(payload, state)

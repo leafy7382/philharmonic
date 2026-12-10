@@ -11,9 +11,11 @@ from guard.constants import (
     EVAL_CMD_HEADER_RE, FORBIDDEN_DIRECT_READ_RE, GROUNDED_SPEC_SECTION_PATTERNS, HIGH_REASONING_READONLY_TYPES,
     ISOLATED_WORKSPACES, MAX_DIRECT_COMMANDS, MAX_DIRECT_MUTATION_FILES, MAX_DIRECT_READ_BYTES,
     MAX_DIRECT_READ_FILES, MAX_DIRECT_READ_LINES, MAX_IMPLEMENTER_REUSE_TURNS, MODE_HEADER_RE, MUTATION_TOOLS,
-    MUTATION_VERBS_RE, NUMBERED_RULE_RE, PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT, READONLY_NON_VERIFICATION_TYPES,
-    READ_TOOLS, REPLAN_IF_HEADER_RE, REVIEW_LENS_HEADER_RE, SCRATCH_ONLY_SUBAGENT_TYPES, SEARCH_TOOLS,
-    SPEC_FILE_HEADER_RE, STAGE_HEADER_RE, STRICT_READONLY_SUBAGENT_TYPES, _extract_call_id,
+    MUTATION_VERBS_RE, NUMBERED_RULE_RE, PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT,
+    READ_TOOLS, REPLAN_IF_HEADER_RE, RESEARCH_VERIFICATION_CANDIDATE_TYPES, REVIEW_LENS_HEADER_RE,
+    SCRATCH_ONLY_SUBAGENT_TYPES, SEARCH_TOOLS, SPEC_FILE_HEADER_RE, STAGE_HEADER_RE,
+    STRICT_READONLY_SUBAGENT_TYPES, VERDICT_CONTRACT_RE, _count_prompt_rules, _extract_call_id,
+    _is_simple_readonly_prompt,
 )
 from guard.model_tiers import (
     ALLOWED_BEST_OF_N_TIERS, ALLOWED_COUNCIL_PROPOSER_TIERS, ALLOWED_HIGH_REASONING_TIERS,
@@ -24,7 +26,7 @@ from guard.model_tiers import (
 from guard.identity import (
     _brain_dir_from_artifact, _get_subagent_type, _is_root_orchestrator, _is_scout_subagent,
     _is_scratch_only_subagent, _is_strict_readonly_subagent, _is_within_allowed_roots,
-    _read_sibling_snapshot, _sync_subagents_from_transcript,
+    _read_sibling_snapshot, _subagent_meta_for_caller, _sync_subagents_from_transcript,
 )
 from guard.path_guards import (
     _extract_target_path, _find_allowed_files_overlap, _get_subagent_allowed_files,
@@ -341,9 +343,7 @@ def _is_simple_readonly_task(type_name: str, prompt_text: str) -> bool:
     norm_type = (type_name or "").strip().lower()
     if norm_type in HIGH_REASONING_READONLY_TYPES or norm_type not in {"scout", "research", "researcher"}:
         return False
-    rule_count = len(NUMBERED_RULE_RE.findall(prompt_text))
-    cleaned_prompt = re.sub(r"(?im)^\s*(?:\d+[.)]\s*)?do\s+not\s+.*$", "", prompt_text)
-    return not MUTATION_VERBS_RE.search(cleaned_prompt) and rule_count <= 3
+    return _is_simple_readonly_prompt(prompt_text)
 
 
 def _validate_spec_file_header(prompt_text: str, type_name: str) -> Tuple[Optional[str], Optional[str]]:
@@ -565,6 +565,12 @@ def _validate_and_prepare_subagent_entry(
         spawn_record["stage"] = stage_val
         spawn_record["stage_history"] = [stage_val]
 
+    if norm_type in RESEARCH_VERIFICATION_CANDIDATE_TYPES:
+        rule_count = _count_prompt_rules(prompt_text)
+        spawn_record["rule_count"] = rule_count
+        spawn_record["verification_contract"] = bool(
+            target_tier != "lite" and rule_count > 3 and VERDICT_CONTRACT_RE.search(prompt_text)
+        )
     spec_file, spec_err = _validate_spec_file_header(prompt_text, type_name)
     if spec_err:
         return _entry_deny(spec_err)
@@ -822,7 +828,7 @@ def _check_send_message_lite_tier(
         return _deny(
             f"Recipient '{recipient}' is a lite-tier ('{lite_model}', {target_meta.get('type', 'scout')}) subagent. "
             f"Do not send code mutation or multi-step (>3 rules) tasks to lite-tier ('{lite_model}') workers. "
-            f"Invoke a standard-tier ('{std_model}') subagent ('research' or 'implementer') instead."
+            f"Invoke a standard-tier ('{std_model}') built-in 'research' (>3 rules for multi-file investigation or VERDICT: verification) or 'implementer' (edits/tests) instead."
         )
     return None
 
@@ -901,9 +907,10 @@ def _handle_send_message(
 
     is_root = _is_root_orchestrator(payload, state)
     if not is_root and re.match(r"^\s*STATUS:", message):
-        from guard.verification import validate_subagent_report
+        from guard.verification import is_verification_subagent, validate_subagent_report
         sub_type = _get_subagent_type(payload, state)
-        if err := validate_subagent_report(message, is_scout=_is_scout_subagent(payload, state), is_readonly_or_scratch=(sub_type in READONLY_NON_VERIFICATION_TYPES)):
+        sub_meta = _subagent_meta_for_caller(payload, state)
+        if err := validate_subagent_report(message, is_scout=_is_scout_subagent(payload, state), is_readonly_or_scratch=not is_verification_subagent(sub_type, sub_meta)):
             return _deny(f"[ORCHESTRATOR GUARD] Subagent report format error in send_message: {err}")
         sent_key = f"sent:{payload.get('conversationId', '')}:{payload.get('executionNum', 0)}"
         reminded = state.setdefault("stop_reminded_executions", [])
@@ -916,10 +923,20 @@ def _handle_send_message(
     recipient_meta = subagent_info if isinstance(subagent_info, dict) else _lookup_recipient_meta(payload, state, raw_recipient)
     recipient_type = str((recipient_meta or {}).get("type_name") or (recipient_meta or {}).get("type") or "").strip().lower()
 
-    if recipient_meta and recipient_type in HIGH_REASONING_READONLY_TYPES:
-        current_epoch = state.get("test_receipt", {}).get("mutation_epoch", 0)
-        spawned_epoch = recipient_meta.get("spawned_mutation_epoch", 0)
-        if current_epoch > spawned_epoch:
+    is_research_cand = recipient_type in RESEARCH_VERIFICATION_CANDIDATE_TYPES
+    if recipient_meta and (
+        recipient_type in HIGH_REASONING_READONLY_TYPES
+        or (is_research_cand and (bool(recipient_meta.get("verification_contract")) or bool(VERDICT_CONTRACT_RE.search(message))))
+    ):
+        from guard.verification import is_verification_subagent
+        current_epoch = int(state.get("test_receipt", {}).get("mutation_epoch", 0) or 0)
+        spawned_epoch = int(recipient_meta.get("spawned_mutation_epoch", 0) or 0)
+        needs_fresh = (
+            recipient_type in HIGH_REASONING_READONLY_TYPES
+            or is_verification_subagent(recipient_type, recipient_meta)
+            or bool(VERDICT_CONTRACT_RE.search(message))
+        )
+        if needs_fresh and current_epoch > spawned_epoch:
             return _deny(
                 f"[ORCHESTRATOR GUARD] Stale {recipient_type} '{recipient}': workspace code was mutated since spawn "
                 f"(epoch {spawned_epoch} -> {current_epoch}). Spawn a fresh '{recipient_type}' via invoke_subagent instead of reusing via send_message."
@@ -1179,7 +1196,7 @@ def _check_forbidden_direct_read(tool_name: str, args: Dict[str, Any]) -> Option
         action_desc = "list or read log or transcript directory/file" if tool_name in DIR_LIST_TOOLS else "read raw log or transcript file"
         return _deny(
             f"[ORCHESTRATOR GUARD] Context separation violation: root orchestrator cannot "
-            f"directly {action_desc} '{Path(target).name}'. Delegate log slicing to a 'scout' subagent (Model='{get_model_for_tier('lite')}')."
+            f"directly {action_desc} '{Path(target).name}'. Delegate log slicing to built-in 'research' (<= 3 rules auto-downgrades to '{get_model_for_tier('lite')}', > 3 rules for bulk log analysis) or 'scout' when exact file paths are known."
         )
     return None
 
@@ -1285,7 +1302,7 @@ def _check_and_record_direct_budget(
             return _deny(
                 f"[ORCHESTRATOR GUARD] Direct execution fast-path read budget "
                 f"({MAX_DIRECT_READ_LINES} lines / {MAX_DIRECT_READ_BYTES} bytes / {MAX_DIRECT_READ_FILES} workspace files) exceeded when reading '{Path(norm_target).name}'. "
-                f"Pass StartLine/EndLine for targeted inspection or delegate to a 'scout' (Model='{get_model_for_tier('lite', tier_map)}') or 'research' (Model='{get_model_for_tier('standard', tier_map)}') subagent."
+                f"Pass StartLine/EndLine for targeted inspection or delegate to built-in 'research' (<= 3 rules -> '{get_model_for_tier('lite', tier_map)}' discovery; > 3 rules -> '{get_model_for_tier('standard', tier_map)}' multi-file investigation) or 'scout' when exact file paths are known."
             )
         read_ranges.append(range_key)
         if file_is_new:
@@ -1336,7 +1353,7 @@ def _check_and_record_direct_budget(
         if len(commands) >= MAX_DIRECT_COMMANDS:
             return _deny(
                 f"[ORCHESTRATOR GUARD] Direct execution fast-path command limit ({MAX_DIRECT_COMMANDS} commands per turn) exceeded. "
-                "Delegate iterative command or test execution to a 'scout', 'research', or 'implementer' subagent."
+                "Delegate discovery/log slicing to built-in 'research' (<= 3 rules for lite discovery, > 3 rules for multi-file investigation or VERDICT: filesystem-metric verification; use 'scout' only when exact file paths are known) and edits/tests to 'implementer'."
             )
         if call_id:
             seen_calls.append(call_id)

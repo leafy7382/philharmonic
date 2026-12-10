@@ -67,17 +67,17 @@ Once `/philharmonic` is active, the main agent picks a workflow based on the siz
 
 ## Roles and Execution Boundaries
 
-Custom agents (`scout`, `implementer`, `verifier`, `reviewer`, `judge`, `council`) are defined lazily as needed; `research` is built in.
+Custom agents (`scout`, `implementer`, `verifier`, `reviewer`, `judge`, `council`) are defined lazily as needed; `research` is built in. On local `agy`, custom `define_subagent(..., EnableWriteTools=false)` roles (`scout`, `verifier`, `reviewer`, `judge`) only receive `read_file` (use when exact file paths are known), whereas built-in `research` runs in a native read-only sandbox with directory listing, search, and read-only shell commands (`<= 3` rules auto-downgrades to `lite` for discovery/log slicing; `> 3` rules stays `standard` and, with a `VERDICT:` contract, qualifies as fresh read-only verification for multi-file investigation or filesystem-metric checks).
 
 | Role | Capability Tier (Default Wire Model) | File Access | Workspace | Job |
 | :--- | :--- | :--- | :--- | :--- |
-| `scout` | `lite` (`flash_lite`) | Read-only | `inherit` | Single-file / single-regex lookups (`<= 1` read call) and targeted `.log`/transcript slicing |
-| `research` | `standard` (`flash`; `frontier`/`inherit` in `MODE: COUNCIL`) | Read-only (built-in) | `inherit` | Multi-file investigation, bulk log analysis, and Council proposals |
+| `scout` | `lite` (`flash_lite`) | Read-only (`read_file`-only on local `agy`) | `inherit` | Targeted lookups (`<= 1` read call) when exact file paths are known |
+| `research` | `standard` (`flash`; `<= 3` rules -> `lite`; `frontier`/`inherit` in `MODE: COUNCIL`) | Read-only native sandbox (built-in: list, search, read-only shell) | `inherit` | Discovery/log slicing (`<= 3` rules), multi-file investigation, `VERDICT:` filesystem-metric verification (`> 3` rules), and Council proposals |
 | `council` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Scratch (`scratch/*.md`) | `inherit` | Scratch markdown notes and Council draft writing outside `swarm` (`EnableWriteTools: true`) |
 | `implementer` | `standard` (`flash`; `frontier` only in `MODE: BEST_OF_N`) | Scoped by `ALLOWED_FILES:` | `inherit`, `branch`, or `share` | Editing code and running tests |
-| `verifier` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only | `inherit` | Independent pass/fail verification after edits |
-| `reviewer` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only | `inherit` | Focused review with a unique `REVIEW_LENS:` |
-| `judge` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only | `inherit` | Blind voting across anonymized Council drafts |
+| `verifier` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only (`read_file`-only on local `agy`) | `inherit` | Independent pass/fail file-content verification after edits |
+| `reviewer` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only (`read_file`-only on local `agy`) | `inherit` | Focused review with a unique `REVIEW_LENS:` |
+| `judge` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only (`read_file`-only on local `agy`) | `inherit` | Blind voting across anonymized Council drafts |
 
 ### Remapping model tiers (e.g., `flash` / `flash_lite` → `hydrogen` or future renames)
 
@@ -202,5 +202,9 @@ python3 -m unittest discover -s tests
 │                   └── references/
 │                       └── advanced_patterns.md # On-demand Best-of-N and Council of Models specifications
 └── tests/
-    └── test_orchestrator_guard.py              # Full guard unit test suite
+    ├── fixtures/
+    │   └── shell_oracle_golden.jsonl           # Golden shfmt AST/tokenizer oracle fixtures
+    ├── shfmt_oracle.py                         # Differential shfmt oracle runner and normalizer
+    ├── test_orchestrator_guard.py              # Full guard unit test suite
+    └── test_shell_oracle.py                    # Shell parser differential oracle & fuzz tests
 ```
