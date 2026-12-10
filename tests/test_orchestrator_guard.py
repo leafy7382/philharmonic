@@ -3500,6 +3500,8 @@ class TestOrchestratorGuard(unittest.TestCase):
 
     def test_module_architecture_and_export_parity(self) -> None:
         import ast
+        import io
+        import tokenize
         import guard
         import guard.constants as guard_constants
 
@@ -3519,15 +3521,28 @@ class TestOrchestratorGuard(unittest.TestCase):
             self.assertTrue(hasattr(guard, compat_sym), f"Missing compat guard.{compat_sym}")
             self.assertTrue(hasattr(orchestrator_guard, compat_sym), f"Missing compat orchestrator_guard.{compat_sym}")
 
+        def _ast_metrics(source: str) -> tuple[ast.Module, int, int, int]:
+            parsed = ast.parse(source)
+            stmt_cnt = sum(1 for n in ast.walk(parsed) if isinstance(n, ast.stmt))
+            node_cnt = sum(1 for _ in ast.walk(parsed))
+            semi_lines = {
+                tok.start[0]
+                for tok in tokenize.generate_tokens(io.StringIO(source).readline)
+                if tok.type == tokenize.OP and tok.string == ";"
+            }
+            return parsed, stmt_cnt, node_cnt, len(semi_lines)
+
         scripts_dir = Path(guard_constants.SCRIPT_DIR)
         guard_dir = scripts_dir / "guard"
         deps: dict[str, list[str]] = {}
-        line_counts: dict[str, int] = {}
+        ast_counts: dict[str, tuple[int, int]] = {}
+        semi_counts: dict[str, int] = {}
         for py_file in sorted(guard_dir.glob("*.py")):
             mod = "guard" if py_file.name == "__init__.py" else f"guard.{py_file.stem}"
             src = py_file.read_text(encoding="utf-8")
-            line_counts[py_file.name] = len(src.splitlines())
-            tree = ast.parse(src)
+            tree, stmt_cnt, node_cnt, semi_cnt = _ast_metrics(src)
+            ast_counts[py_file.name] = (stmt_cnt, node_cnt)
+            semi_counts[py_file.name] = semi_cnt
             edges: set[str] = set()
             for node in tree.body:
                 if isinstance(node, ast.Import):
@@ -3555,28 +3570,44 @@ class TestOrchestratorGuard(unittest.TestCase):
             _check_acyclic(mod_name)
         self.assertEqual(len(visited), len(deps))
 
-        self.assertLess(len((scripts_dir / "orchestrator_guard.py").read_text(encoding="utf-8").splitlines()), 100)
-        budgets = {
-            "__init__.py": 110,
-            "ast_guard.py": 250,
-            "cli.py": 250,
-            "constants.py": 350,
-            "identity.py": 900,
-            "model_tiers.py": 360,
-            "path_guards.py": 620,
-            "policies.py": 560,
-            "root_allowlist.py": 460,
-            "shell_targets.py": 500,
-            "shell_tokens.py": 1000,
-            "state_store.py": 360,
-            "subagent_policy.py": 1500,
-            "verification.py": 1250,
+        _, entry_stmts, entry_nodes, entry_semi = _ast_metrics((scripts_dir / "orchestrator_guard.py").read_text(encoding="utf-8"))
+        self.assertLess(entry_stmts, 70)
+        self.assertLess(entry_nodes, 700)
+        self.assertEqual(entry_semi, 0)
+
+        # Formatting-invariant per-module AST budgets: (max_statements, max_nodes).
+        ast_budgets = {
+            "__init__.py": (50, 500),
+            "ast_guard.py": (180, 2800),
+            "cli.py": (230, 2600),
+            "constants.py": (220, 2200),
+            "identity.py": (800, 11000),
+            "model_tiers.py": (260, 3800),
+            "path_guards.py": (520, 7200),
+            "policies.py": (480, 6500),
+            "root_allowlist.py": (380, 5400),
+            "shell_targets.py": (620, 9800),
+            "shell_tokens.py": (1250, 17000),
+            "state_store.py": (340, 4000),
+            "subagent_policy.py": (1250, 16000),
+            "verification.py": (1100, 15000),
         }
-        self.assertEqual(set(budgets.keys()), set(line_counts.keys()))
-        for fname, limit in budgets.items():
-            self.assertLess(line_counts[fname], limit, f"{fname} exceeded {limit} lines: {line_counts[fname]}")
-        self.assertGreater(sum(line_counts.values()), 0)
-        self.assertLess(sum(line_counts.values()), 7600)
+        self.assertEqual(set(ast_budgets.keys()), set(ast_counts.keys()))
+        for fname, (max_stmts, max_nodes) in ast_budgets.items():
+            stmts, nodes = ast_counts[fname]
+            self.assertLess(stmts, max_stmts, f"{fname} exceeded {max_stmts} AST statements: {stmts}")
+            self.assertLess(nodes, max_nodes, f"{fname} exceeded {max_nodes} AST nodes: {nodes}")
+        total_stmts = sum(s for s, _ in ast_counts.values())
+        total_nodes = sum(n for _, n in ast_counts.values())
+        self.assertGreater(total_stmts, 0)
+        self.assertLess(total_stmts, 7000)
+        self.assertLess(total_nodes, 96000)
+
+        # Multi-statement semicolon-packing ratchet (tightened to 0 across all guard/*.py in Phase 5).
+        semi_ratchet = {"cli.py": 1, "identity.py": 3, "shell_targets.py": 13, "shell_tokens.py": 40, "state_store.py": 2}
+        for fname, semi_cnt in semi_counts.items():
+            max_semi = semi_ratchet.get(fname, 0)
+            self.assertLessEqual(semi_cnt, max_semi, f"{fname} has {semi_cnt} semicolon-packed lines (limit {max_semi})")
 
     def test_root_safe_git_push_allowlist(self) -> None:
         root_p = self._brain_payload("root-git-push", lastUserInput="/philharmonic safe git push")
@@ -3972,7 +4003,7 @@ class TestOrchestratorGuard(unittest.TestCase):
 
         loaded_preinv, out_preinv = _probe("pre-invocation", {"artifactDirectoryPath": str(inactive_dir), "isSubagent": False})
         self.assertEqual(out_preinv, {})
-        self.assertTrue(loaded_preinv.isdisjoint(common_forbidden | {"guard.policies", "guard.subagent_policy", "guard.path_guards", "tempfile", "select"}))
+        self.assertTrue(loaded_preinv.isdisjoint(common_forbidden | {"guard.model_tiers", "guard.policies", "guard.subagent_policy", "guard.path_guards", "tempfile", "select"}))
 
         loaded_pretool_inactive, out_pretool_inactive = _probe(
             "pre-tool",
@@ -3984,7 +4015,7 @@ class TestOrchestratorGuard(unittest.TestCase):
         self.assertEqual(out_pretool_inactive.get("decision"), "allow")
         self.assertTrue(
             loaded_pretool_inactive.isdisjoint(
-                common_forbidden | {"guard.shell_targets", "guard.root_allowlist", "guard.ast_guard", "guard.subagent_policy", "guard.path_guards", "tempfile", "select"}
+                common_forbidden | {"guard.model_tiers", "guard.shell_targets", "guard.root_allowlist", "guard.ast_guard", "guard.subagent_policy", "guard.path_guards", "tempfile", "select"}
             )
         )
 
@@ -5097,8 +5128,11 @@ class TestOrchestratorGuard(unittest.TestCase):
         for pat_name in ("_SUBAGENT_CONTRACT_TASK_RE", "_SUBAGENT_CONTRACT_HDR_RE", "_SUBAGENT_SENDER_RE"):
             self.assertIs(getattr(identity_mod, pat_name), getattr(state_store_mod, pat_name))
 
-        identity_lines = (Path(guard_constants.SCRIPT_DIR) / "guard" / "identity.py").read_text(encoding="utf-8").splitlines()
-        self.assertLess(len(identity_lines), 790)
+        import ast
+
+        identity_src = (Path(guard_constants.SCRIPT_DIR) / "guard" / "identity.py").read_text(encoding="utf-8")
+        identity_stmts = sum(1 for n in ast.walk(ast.parse(identity_src)) if isinstance(n, ast.stmt))
+        self.assertLess(identity_stmts, 700)
 
     def test_shell_parser_clobber_compound_and_named_fd_fixes(self) -> None:
         import guard.shell_targets as guard_targets
