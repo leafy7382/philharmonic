@@ -35,7 +35,7 @@ _SAFE_DEV_META_VERBS = frozenset({
     "python", "python3", "pytest", "node", "npm", "npx", "git", "cargo", "go", "rustc", "ruff", "flake8",
     "mypy", "eslint", "tsc", "pip", "pip3", "uv", "poetry", "make", "cmake", "gcc", "clang", "java", "javac", "ruby", "perl", "php",
 })
-_READONLY_GIT_SUBCMDS = frozenset({"status", "diff", "log", "show", "rev-parse", "describe", "ls-files", "ls-tree", "shortlog", "blame", "grep", "rev-list", "cat-file", "for-each-ref", "merge-base", "name-rev", "check-ignore", "version", "help"})
+_READONLY_GIT_SUBCMDS = frozenset({"status", "diff", "log", "show", "rev-parse", "describe", "ls-files", "ls-tree", "shortlog", "blame", "grep", "rev-list", "cat-file", "for-each-ref", "merge-base", "name-rev", "check-ignore", "count-objects", "version", "help"})
 _BAD_GIT_OPTS = frozenset({"-c", "--config-env", "--exec-path", "--upload-pack", "--receive-pack", "--output", "--ext-diff", "--open-files-in-pager", "--no-index", "--exec"})
 _BAD_GIT_PREFIXES = tuple(o + "=" for o in _BAD_GIT_OPTS if o.startswith("--"))
 _GIT_GLOBAL_VAL_OPTS = frozenset({"-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--list-cmds"})
@@ -132,6 +132,15 @@ def _is_safe_readonly_git_tokens(arg_tokens: List[str], cur_dir: str, payload: D
         return not skip_req
     if subcmd == "remote": return not sub_args or all(t in {"-v", "--verbose"} for t in sub_args) or sub_args[0] in {"show", "get-url"}
     if subcmd == "reflog": return not sub_args or sub_args[0] in {"show", "exists"} or (sub_args[0].startswith("-") and not any(x in sub_args for x in ("expire", "delete", "drop")))
+    if subcmd == "stash":
+        return (
+            bool(sub_args)
+            and sub_args[0] in {"list", "show"}
+            and not walk_cli_flags(
+                sub_args[1:],
+                FlagSpec(bad_opts=frozenset({"--output", "--open-files-in-pager", "-O"}), bad_short_chars="O", stop_at_dd=False, gnu_abbrev=True),
+            ).bad_hit
+        )
     return subcmd == "fsck" and not walk_cli_flags(sub_args, FlagSpec(bad_opts=frozenset({"--lost-found"}), stop_at_dd=False, gnu_abbrev=True)).bad_hit
 
 
@@ -467,7 +476,7 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
         verb, raw_tok, args = sub.verb, sub.raw_verb, list(sub.args)
         stdin_exec = stdin_exec or (verb == "exec" and sc_has_in)
         has_unv = has_unv or sub.unwrap_unv or sub.opaque or sub.has_named_fd or bool(sub.subshell_opens or sub.subshell_closes)
-        if verb and Path(raw_tok).name.lower() != "orchestrator_guard.py" and not _is_canonical_cmd_path(verb, raw_tok):
+        if verb and Path(raw_tok).name.lower() != "orchestrator_guard.py" and not _is_canonical_cmd_path(verb, raw_tok, cwd=eff_cwd, payload=safe_payload):
             write_targets.extend(_flag_protected_candidates([raw_tok, *args], eff_cwd, safe_payload, guard_sentinel))
             has_unv = True
 

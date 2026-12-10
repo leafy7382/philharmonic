@@ -5247,6 +5247,157 @@ class TestOrchestratorGuard(unittest.TestCase):
             self.assertEqual(self._pre("run_command", {"CommandLine": cmd})["decision"], "deny", f"Root must deny {cmd!r}")
             self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, cid="p2-impl")["decision"], "deny", f"Impl must deny {cmd!r}")
 
+    def test_batch1_venv_pytest_git_redir_and_state_diagnostics(self) -> None:
+        import shutil
+        import guard.ast_guard as guard_ast
+        import guard.shell_targets as guard_targets
+        import guard.shell_tokens as guard_tokens
+
+        root_p = self._brain_payload("batch1-root", root="batch1/brain", lastUserInput="/philharmonic batch1 tests")
+        orchestrator_guard._cli_activate(root_p)
+        self._reg_sub("implementer", "batch1-impl", "flash", payload=root_p, allowed_files=["src/a.py"])
+        self._reg_sub("scout", "batch1-scout", "flash_lite", payload=root_p)
+        impl_p = dict(root_p, conversationId="batch1-impl", isSubagent=True)
+        scout_p = dict(root_p, conversationId="batch1-scout", isSubagent=True)
+
+        ws = Path(tempfile.mkdtemp(prefix="_tmp_batch1_ws_", dir=str(orchestrator_guard.PROJECT_ROOT)))
+        try:
+            (ws / ".venv" / "bin").mkdir(parents=True)
+            (ws / ".local" / "bin").mkdir(parents=True)
+            (ws / "venv" / "bin").mkdir(parents=True)
+            pytest_bin = ws / ".venv" / "bin" / "pytest"
+            pytest_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            py313_bin = ws / ".local" / "bin" / "python3.13"
+            try:
+                py313_bin.symlink_to(sys.executable)
+            except OSError:
+                py313_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            py3_bin = ws / "venv" / "bin" / "python3"
+            py3_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            plurk_bin = ws / ".local" / "bin" / "plurkfood"
+            plurk_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            outside_venv = Path(self.artifact_dir) / "outside_venv"
+            (outside_venv / "bin").mkdir(parents=True)
+            (outside_venv / "bin" / "pytest").write_text("#!/bin/sh\n", encoding="utf-8")
+            (ws / "bad_ws").mkdir()
+            (ws / "bad_ws" / ".venv").symlink_to(outside_venv)
+            (ws / "bad_bin" / ".venv").mkdir(parents=True)
+            (ws / "bad_bin" / ".venv" / "bin").symlink_to(outside_venv / "bin")
+
+            # 1. Workspace venv runners (PreToolUse + PostToolUse receipt + negatives)
+            ok_venv_cmds = (
+                (f"{pytest_bin} -q", str(orchestrator_guard.PROJECT_ROOT)),
+                (f"{py313_bin} -B -m pytest -p no:cacheprovider", str(orchestrator_guard.PROJECT_ROOT)),
+                (".venv/bin/pytest -q", str(ws)),
+                (f"{py3_bin} -B -m pytest -pno:cacheprovider", str(orchestrator_guard.PROJECT_ROOT)),
+            )
+            for idx, (vcmd, vcwd) in enumerate(ok_venv_cmds, start=1):
+                self._seed_state(impl_p, test_receipt={"dirty": True, "verified": False, "last_mutated_file": "src/a.py", "last_test_cmd": "", "mutation_epoch": idx})
+                self.assertEqual(self._pre("run_command", {"CommandLine": vcmd, "Cwd": vcwd}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root allow failed: {vcmd}")
+                self.assertEqual(self._pre("run_command", {"CommandLine": vcmd, "Cwd": vcwd}, base=impl_p, call_id=f"v-impl-{idx}")["decision"], "allow", f"Impl allow failed: {vcmd}")
+                self.assertFalse(guard_targets._extract_shell_write_targets(vcmd, [vcmd], cwd=vcwd, payload=impl_p)[1], f"has_unv should be False for {vcmd}")
+                self._post("run_command", {"CommandLine": vcmd, "Cwd": vcwd}, output="1 passed", exit_code=0, base=impl_p, call_id=f"v-impl-{idx}")
+                rcpt = self._load_st(impl_p)["test_receipt"]
+                self.assertFalse(rcpt["dirty"], f"PostToolUse failed to clear dirty for {vcmd}")
+                self.assertTrue(rcpt["verified"], f"PostToolUse failed to verify for {vcmd}")
+
+            bad_venv_cmds = (
+                f"{plurk_bin} --help",
+                f'{py313_bin} -c "print(1)"',
+                f"{ws}/.venv/bin/python3.12 -m pytest",
+                f"{ws}/missing/.venv/bin/pytest -q",
+                f"{ws}/bad_ws/.venv/bin/pytest -q",
+                f"{ws}/bad_bin/.venv/bin/pytest -q",
+            )
+            for bad_v in bad_venv_cmds:
+                self.assertEqual(self._pre("run_command", {"CommandLine": bad_v}, base=root_p)["decision"], "deny", f"Root must deny {bad_v}")
+                self.assertEqual(self._pre("run_command", {"CommandLine": bad_v}, base=impl_p)["decision"], "deny", f"Impl must deny {bad_v}")
+            self.assertFalse(guard_tokens._is_workspace_venv_runner(str(orchestrator_guard.PROJECT_ROOT / ".agents" / ".venv" / "bin" / "pytest")))
+            self.assertFalse(guard_tokens._is_workspace_venv_runner(str(orchestrator_guard.PROJECT_ROOT / ".git" / ".venv" / "bin" / "pytest")))
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+
+        # 2. pytest -p no:<plugin> allowed vs mutating/filtering/unpaired flags blocked
+        for idx, ok_pt in enumerate(("pytest -p no:cacheprovider", "pytest -pno:cacheprovider", "pytest -qp no:randomly", "python3 -B -m pytest -p no:cacheprovider -p no:xdist"), start=20):
+            self.assertTrue(guard_ast._is_test_command(ok_pt), f"_is_test_command should allow {ok_pt}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": ok_pt}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root should allow {ok_pt}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": ok_pt}, base=impl_p)["decision"], "allow", f"Impl should allow {ok_pt}")
+
+        for bad_pt in (
+            "pytest -p evil_plugin", "pytest -pevil_plugin", "pytest -p no:", "pytest -p",
+            "pytest -p no:cacheprovider -p evil", "pytest -o addopts=x", "pytest --override-ini=addopts=x",
+            "pytest -c evil.ini", "pytest --config-file evil.ini", "pytest --rootdir /tmp",
+            "pytest --confcutdir /tmp", "pytest -k test_one", "pytest -ktest_one",
+            "pytest --deselect tests/test_a.py::test_b", "pytest --cov", "pytest --cov=src",
+            "pytest --cov -p no:cacheprovider",
+        ):
+            self.assertFalse(guard_ast._is_test_command(bad_pt), f"_is_test_command must reject {bad_pt}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_pt}, base=root_p)["decision"], "deny", f"Root must deny {bad_pt}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_pt}, base=impl_p)["decision"], "deny", f"Impl must deny {bad_pt}")
+        self.assertFalse(guard_ast._is_test_command("pytest -p no:cacheprovider || true"))
+        self._seed_state(impl_p, test_receipt={"dirty": True, "verified": False, "last_mutated_file": "src/a.py", "last_test_cmd": "", "mutation_epoch": 9})
+        self._post("run_command", {"CommandLine": "pytest -p no:cacheprovider || true"}, output="1 passed", exit_code=0, base=impl_p, call_id="pt-or-true")
+        self.assertTrue(self._load_st(impl_p)["test_receipt"]["dirty"])
+        self.assertFalse(self._load_st(impl_p)["test_receipt"]["verified"])
+
+        # 3. Read-only git count-objects and stash list/show
+        for idx, ok_git in enumerate(("git count-objects", "git count-objects -vH", "git stash list", "git stash show", "git stash show --stat", "git stash show -p"), start=30):
+            self.assertEqual(self._pre("run_command", {"CommandLine": ok_git}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root allow failed: {ok_git}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": ok_git}, base=scout_p)["decision"], "allow", f"Scout allow failed: {ok_git}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": ok_git}, base=impl_p)["decision"], "allow", f"Impl allow failed: {ok_git}")
+
+        for bad_git in (
+            "git stash", "git stash -u", "git stash push", "git stash pop", "git stash apply",
+            "git stash drop", "git stash clear", "git stash branch x", "git stash create",
+            "git stash store abc", "git stash save msg", "git stash show --output=x",
+            "git stash show --output x", "git stash show -O", "git stash show --open-files-in-pager=sh",
+            "git count-objects --output=x",
+        ):
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_git}, base=root_p)["decision"], "deny", f"Root must deny {bad_git}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_git}, base=scout_p)["decision"], "deny", f"Scout must deny {bad_git}")
+
+        # 4. Unified 2>/dev/null handling for read-only & scratch-py vs real redirects
+        import guard.root_allowlist as guard_root_allowlist
+        scratch_dir = Path(root_p["artifactDirectoryPath"]) / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        benign_py = scratch_dir / "helper_b1.py"
+        benign_py.write_text("print('ok')\n", encoding="utf-8")
+        self._reg_sub("implementer", "batch1-impl-noaf", "flash", payload=root_p)
+        impl_noaf_p = dict(root_p, conversationId="batch1-impl-noaf", isSubagent=True)
+        for idx, ok_redir in enumerate(("ls -la 2>/dev/null", "ls -la 2> /dev/null", "ls -la >/dev/null", "ls -la 2>&1", "ls orchestrator_state.json 2>/dev/null"), start=40):
+            self.assertEqual(self._pre("run_command", {"CommandLine": ok_redir}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root should allow {ok_redir}")
+        for ok_spy in (f"python3 {benign_py} 2>/dev/null", f"python3 {benign_py} 2> /dev/null"):
+            self.assertTrue(guard_root_allowlist._is_safe_scratch_python_script_invocation(ok_spy, [ok_spy], str(orchestrator_guard.PROJECT_ROOT), impl_noaf_p, self._load_st(impl_noaf_p), False))
+            self.assertEqual(self._pre("run_command", {"CommandLine": ok_spy}, base=impl_noaf_p)["decision"], "allow", f"Impl should allow scratch-py with 2>/dev/null: {ok_spy}")
+
+        for bad_redir in (
+            "echo x > out.txt", "echo x 1> out.txt", "echo x >> out.txt", "echo x &> out.txt", "echo x >| out.txt",
+        ):
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_redir}, base=root_p)["decision"], "deny", f"Root must deny {bad_redir}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_redir}, base=scout_p)["decision"], "deny", f"Scout must deny {bad_redir}")
+        for bad_spy in (f"python3 {benign_py} > {scratch_dir}/o.txt", f"python3 {benign_py} 1> {scratch_dir}/o.txt", f"python3 {benign_py} >> {scratch_dir}/o.txt"):
+            self.assertFalse(guard_root_allowlist._is_safe_scratch_python_script_invocation(bad_spy, [bad_spy], str(orchestrator_guard.PROJECT_ROOT), impl_noaf_p, self._load_st(impl_noaf_p), False))
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_spy}, base=impl_noaf_p)["decision"], "deny", f"Impl must deny {bad_spy}")
+
+        # 5. Split state diagnostics accuracy
+        git_anc = f"git -C {orchestrator_guard.PROJECT_ROOT} unsupported_subcmd"
+        for p_who in (root_p, impl_p):
+            res_anc = self._pre("run_command", {"CommandLine": git_anc}, base=p_who)
+            self.assertEqual(res_anc["decision"], "deny")
+            self.assertNotIn("Direct modification of guard state files", res_anc["reason"])
+            self.assertIn("ancestor", res_anc["reason"].lower())
+
+        for syn_cmd in ("echo $(id)", "echo 'unclosed", "cat <<EOF\n$(id)\nEOF", "$CMD foo", "echo $'hi'", "echo x > $FOO"):
+            res_syn = self._pre("run_command", {"CommandLine": syn_cmd}, base=root_p)
+            self.assertEqual(res_syn["decision"], "deny", f"Root must deny {syn_cmd!r}")
+            self.assertNotIn("Direct modification of guard state files", res_syn["reason"], f"Wrong state msg for {syn_cmd!r}")
+
+        for st_cmd in ("echo {} > orchestrator_state.json", "rm -rf .agents/.state", f"echo x > {Path(root_p['artifactDirectoryPath']) / 'orchestrator_state.json'}"):
+            res_st = self._pre("run_command", {"CommandLine": st_cmd}, base=root_p)
+            self.assertEqual(res_st["decision"], "deny", f"Must deny {st_cmd!r}")
+            self.assertIn("Direct modification of guard state files", res_st["reason"], f"Expected state msg for {st_cmd!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import os
 from pathlib import Path
 import re
 import sys
 from typing import Any, Dict, FrozenSet, Iterator, List, NamedTuple, Optional, Sequence, Tuple
 
 from guard.constants import PROJECT_ROOT, TEST_CMD_START_RE, TRIVIAL_EVAL_CMD_RE, TRIVIAL_TEST_FLAG_RE
+from guard.identity import _resolved_workspace_paths
 from guard.path_guards import _is_guard_plugin_cwd, _is_staging_or_tmp_path, _resolve_cmd_target, _sanitize_decoded_shell_token
 
 SAFE_XARGS_READONLY_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "wc", "cat", "head", "tail", "ls", "stat", "file", "echo", "printf", "basename", "dirname", "md5sum", "sha256sum", "sha1sum", "cksum", "du", "realpath", "readlink"})
@@ -27,6 +29,8 @@ _LEADING_GROUPING_WORDS = frozenset({"(", "{", "!", "if", "while", "until", "the
 _TRAILING_GROUPING_TOKENS = frozenset({")", "}"})
 _STANDALONE_END_WORDS = frozenset({"fi", "done", "esac"})
 _PY_VERB_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|pypy(?:\d+(?:\.\d+)*)?)$")
+_VENV_RUNNER_BIN_RE = re.compile(r"^(?:python|python3(?:\.\d+)?|pytest)$")
+_VENV_DIR_NAMES = frozenset({".venv", "venv", ".local"})
 _MUTATING_EVAL_VERBS = frozenset({"rm", "unlink", "shred", "mv", "cp", "tee", "touch", "truncate", "dd", "patch", "install", "ln", "chmod", "chown", "chgrp", "mkdir", "rmdir", "rsync", "split", "csplit", "link", "mktemp", "mkfifo", "mknod", "wget", "dos2unix", "unix2dos", "fallocate", "sponge", "tar", "unzip", "xargs"})
 _INTERPRETER_EVAL_RE = re.compile(r"^(?:[gmn]?awk|sed|(?:perl|node|ruby|php|lua)(?:\d+(?:\.\d+)*)?)$")
 
@@ -412,12 +416,59 @@ def walk_cli_flags(args: Sequence[str], spec: FlagSpec) -> FlagWalkResult:
     return FlagWalkResult(tuple(pos), tuple(opt_pairs), tuple(flags_seen), bad_hit, bool(skip_opt), rest_index)
 
 
-def _is_canonical_cmd_path(verb: str, raw_tok: str) -> bool:
-    """Return True if raw_tok is bare or in /bin, /usr/bin, /usr/local/bin (or sys.executable for python)."""
-    if "/" not in raw_tok: return True
+def _is_workspace_venv_runner(
+    raw_verb: str, cwd: str = "", payload: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True if raw_verb is an existing workspace-local venv python/pytest executable."""
+    if not raw_verb or "/" not in raw_verb or raw_verb.startswith("~") or _has_nul_or_surrogate_input(raw_verb):
+        return False
+    try:
+        base = Path(os.path.expanduser(cwd)) if cwd else PROJECT_ROOT
+        if not base.is_absolute():
+            base = PROJECT_ROOT / base
+        raw_p = Path(raw_verb)
+        cand = raw_p if raw_p.is_absolute() else (base / raw_p)
+        norm_path = Path(os.path.normpath(str(cand)))
+        if not _VENV_RUNNER_BIN_RE.fullmatch(norm_path.name):
+            return False
+        bin_dir = norm_path.parent
+        venv_dir = bin_dir.parent
+        ws_dir = venv_dir.parent
+        if bin_dir.name != "bin" or venv_dir.name not in _VENV_DIR_NAMES:
+            return False
+        ws_res, venv_res, bin_res, cand_parent_res = ws_dir.resolve(), venv_dir.resolve(), bin_dir.resolve(), cand.parent.resolve()
+    except (OSError, ValueError):
+        return False
+    if cand_parent_res != bin_res or not (venv_res == ws_res or ws_res in venv_res.parents) or not (bin_res == ws_res or ws_res in bin_res.parents):
+        return False
+    safe_pl = payload if isinstance(payload, dict) else {}
+    allowed_ws = [PROJECT_ROOT.resolve(), *_resolved_workspace_paths(safe_pl.get("workspacePaths"))]
+    matched_root = next((rt for rt in allowed_ws if ws_res == rt or rt in ws_res.parents), None)
+    if matched_root is None or _is_guard_plugin_cwd(str(ws_res)) or _is_guard_plugin_cwd(str(bin_res)):
+        return False
+    try:
+        rel_parts = bin_res.relative_to(matched_root).parts
+    except ValueError:
+        return False
+    if any(part in {".agents", ".git"} for part in (*rel_parts, *ws_res.parts)):
+        return False
+    return os.path.isfile(norm_path)
+
+
+def _is_canonical_cmd_path(
+    verb: str, raw_tok: str, *, cwd: str = "", payload: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Return True if raw_tok is bare or in /bin, /usr/bin, /usr/local/bin (or sys.executable / workspace venv runner)."""
+    if "/" not in raw_tok:
+        return True
     low = raw_tok.lower()
-    if low in {f"/bin/{verb}", f"/usr/bin/{verb}", f"/usr/local/bin/{verb}"}: return True
-    return bool(_PY_VERB_RE.match(verb)) and bool(sys.executable) and low == sys.executable.lower()
+    if low in {f"/bin/{verb}", f"/usr/bin/{verb}", f"/usr/local/bin/{verb}"}:
+        return True
+    if verb in {"pytest", "py.test"} or _PY_VERB_RE.match(verb):
+        if bool(_PY_VERB_RE.match(verb)) and bool(sys.executable) and low == sys.executable.lower():
+            return True
+        return _is_workspace_venv_runner(raw_tok, cwd=cwd, payload=payload)
+    return False
 
 
 _SAFE_WRAPPER_SPECS: Dict[str, Tuple[frozenset[str], str, int]] = {"nohup": (frozenset(), "", 0), "command": (frozenset(), "", 0), "builtin": (frozenset(), "", 0), "exec": (frozenset({"-a"}), "a", 0), "nice": (frozenset({"-n", "--adjustment"}), "n", 0), "timeout": (frozenset({"-k", "--kill-after", "-s", "--signal"}), "sk", 1), "time": (frozenset({"-o", "--output", "-f", "--format"}), "of", 0)}

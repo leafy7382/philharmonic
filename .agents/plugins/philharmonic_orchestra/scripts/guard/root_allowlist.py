@@ -194,7 +194,7 @@ def _is_root_allowlisted_subcmd(
     ):
         return False, cur_dir
 
-    is_py_verb, is_canon = bool(_PY_VERB_RE.match(verb)), _is_canonical_cmd_path(verb, raw_tok)
+    is_py_verb, is_canon = bool(_PY_VERB_RE.match(verb)), _is_canonical_cmd_path(verb, raw_tok, cwd=cur_dir, payload=payload)
     if Path(raw_tok).name.lower() == "orchestrator_guard.py":
         if _is_readonly_canonical_guard_invocation(raw_tok, arg_tokens, cur_dir, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False):
             return True, cur_dir
@@ -296,11 +296,11 @@ def _is_safe_scratch_python_script_invocation(
     try:
         if mentions_state or not cmd or not sub_cmds or len(sub_cmds) != 1: return False
         p = parsed if parsed is not None else parse_shell_command(cmd)
-        if p.has_nul_surr or p.has_ansi_c or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_subshell or p.redir_targets or len(p.subcmds) != 1: return False
-        if ">" in p.unquoted or "<" in p.unquoted or _UNQUOTED_REDIR_OUT_RE.search(p.unquoted) or any(ch in p.unquoted for ch in ("$", "`", "{", "}", "*", "?")): return False
+        if p.has_nul_surr or p.has_ansi_c or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_subshell or p.has_named_fd or p.redir_targets or len(p.subcmds) != 1: return False
+        if bool(p.redir_targets) or bool(_UNQUOTED_REDIR_OUT_RE.search(p.unquoted)) or "<" in p.unquoted or any(ch in p.unquoted for ch in ("$", "`", "{", "}", "*", "?")): return False
         if _is_guard_plugin_cwd(cwd) or _is_under_root(cwd, (PROJECT_ROOT / ".agents" / ".state").resolve()): return False
         sub = p.subcmds[0]
-        if sub.prec_delim or sub.next_delim or sub.has_in_redir or sub.redir_targets or any(is_r for _, is_r, _ in sub.raw_tokens): return False
+        if sub.prec_delim or sub.next_delim or sub.has_in_redir or sub.redir_targets: return False
         if sub.unwrap_unv or sub.opaque or not sub.verb or not _PY_VERB_RE.fullmatch(sub.verb) or _has_shell_path_expansion(sub.raw_verb) or any(ch in sub.raw_verb for ch in ("$", "`", "{", "*", "?")): return False
         arg_tokens = list(sub.args)
         ok_py, mode, target, _ = _parse_python_cli(arg_tokens)

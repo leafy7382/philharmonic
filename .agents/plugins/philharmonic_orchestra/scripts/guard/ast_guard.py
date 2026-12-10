@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import posixpath
+import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from guard.constants import TRIVIAL_TEST_FLAG_RE
 from guard.path_guards import _is_staging_or_tmp_path, _resolve_cmd_target
 from guard.shell_tokens import (
     FlagSpec, ParsedCommand, ParsedSubcmd, _OPAQUE_EXEC_VERBS, _PY_VERB_RE, _SHELL_WRAPPER_VERBS,
-    _fold_shell_line_continuations, _has_unquoted_cmd_subst, _is_canonical_cmd_path, _is_dangerous_env_assignment,
-    _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
+    _advance_effective_cwd, _fold_shell_line_continuations, _has_unquoted_cmd_subst, _is_canonical_cmd_path,
+    _is_dangerous_env_assignment, _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
 )
 
+_PYTEST_NO_PLUGIN_RE = re.compile(r"^no:[A-Za-z0-9_.-]+$")
 _PYTEST_PATH_OUTPUT_FLAGS = frozenset({"--junitxml", "--junit-xml", "--basetemp", "--resultlog", "--result-log", "--html", "--cov-report", "--log-file"})
 _PYTEST_STAGING_VAL_FLAGS = frozenset({"--rootdir", "--confcutdir", "--basetemp", "--junitxml", "--junit-xml", "-c"})
-_PYTEST_OTHER_MUT_FLAGS = frozenset({"-o", "--override-ini", "-c", "-p", "--config-file", "--rootdir", "--confcutdir"})
+_PYTEST_OTHER_MUT_FLAGS = frozenset({"-o", "--override-ini", "-c", "-k", "--deselect", "--config-file", "--rootdir", "--confcutdir"})
 _PYTEST_SKIP_VAL_FLAGS = frozenset({
     "-k", "-m", "-p", "-o", "--override-ini", "-W", "--maxfail", "--tb", "--capture", "--show-capture",
     "--durations", "--durations-min", "--log-level", "--log-format", "--log-date-format", "--import-mode",
@@ -50,7 +52,7 @@ _TEST_RUNNER_RULES: Dict[str, Tuple[Optional[str], frozenset[str], str, frozense
 
 _PYTEST_FLAG_SPEC = FlagSpec(
     val_opts=_PYTEST_PATH_OUTPUT_FLAGS | _PYTEST_STAGING_VAL_FLAGS | _PYTEST_OTHER_MUT_FLAGS | _PYTEST_SKIP_VAL_FLAGS,
-    short_val_chars="ocpkmW", bad_opts=_PYTEST_PATH_OUTPUT_FLAGS | _PYTEST_OTHER_MUT_FLAGS, bad_short_chars="ocp", stop_at_dd=False, gnu_abbrev=True,
+    short_val_chars="ocpkmW", bad_opts=_PYTEST_PATH_OUTPUT_FLAGS | _PYTEST_OTHER_MUT_FLAGS | frozenset({"--cov"}), bad_short_chars="ock", stop_at_dd=False, gnu_abbrev=True,
 )
 _UNITTEST_FLAG_SPEC = FlagSpec(
     val_opts=frozenset({"-s", "--start-directory", "-t", "--top-level-directory", "-p", "--pattern", "-k"}),
@@ -83,7 +85,8 @@ def _extract_pytest_target_check(pytest_args: List[str], cur_dir: str = "", payl
     safe_pl = payload if isinstance(payload, dict) else {}
     w = walk_cli_flags(pytest_args, _PYTEST_FLAG_SPEC)
     targets = [out_v for opt, val in w.opt_pairs if opt in _PYTEST_PATH_OUTPUT_FLAGS and (out_v := (val.split(":", 1)[1] if opt == "--cov-report" and ":" in val else val))]
-    mut = w.bad_hit or any(opt in _PYTEST_STAGING_VAL_FLAGS and _is_staging_test_path(val, cur_dir, safe_pl) for opt, val in w.opt_pairs) or any(_is_staging_test_path(tok.split("::", 1)[0], cur_dir, safe_pl) for tok in w.positionals)
+    bad_p = any(opt == "-p" and not _PYTEST_NO_PLUGIN_RE.fullmatch(val) for opt, val in w.opt_pairs)
+    mut = w.bad_hit or w.missing_value or bad_p or any(opt in _PYTEST_STAGING_VAL_FLAGS and _is_staging_test_path(val, cur_dir, safe_pl) for opt, val in w.opt_pairs) or any(_is_staging_test_path(tok.split("::", 1)[0], cur_dir, safe_pl) for tok in w.positionals)
     return targets, mut
 
 
@@ -134,13 +137,18 @@ def _is_test_command(
         if p.has_nul_surr or p.has_ansi_c or p.has_subshell or p.has_cmd_subst or p.has_unclosed or p.has_masking or _payload_has_raw_cr(cmd, payload) or not p.subcmds:
             return False
         subs, check_next = p.subcmds, True
-    found_test = False
+    eff_dir, found_test = cur_dir, False
     for sub in subs:
         if any(_is_dangerous_env_assignment(f"{k}{'+=' if app else '='}{v}") for k, app, v in sub.env_assigns):
             return False
         verb, args_t = sub.verb, list(sub.args)
         if sub.unwrap_unv or verb in (_SHELL_WRAPPER_VERBS | _OPAQUE_EXEC_VERBS | {"xargs", "pushd", "popd"}) or (verb == "find" and any(t in {"-exec", "-execdir", "-ok", "-okdir", "-delete"} for t in args_t)):
             return False
+        if verb == "cd":
+            eff_dir, _, cd_unv = _advance_effective_cwd(sub.raw, eff_dir, parsed_sub=sub)
+            if cd_unv:
+                return False
+            continue
         if verb in {"export", "declare", "typeset", "local", "readonly"}:
             if any(_is_dangerous_env_assignment(t if "=" in t else f"{t}=") for t in args_t if t != "--" and not t.startswith("-")):
                 return False
@@ -152,7 +160,7 @@ def _is_test_command(
         )
         if not is_runner:
             continue
-        if not _is_canonical_cmd_path(verb, sub.raw_verb) or TRIVIAL_TEST_FLAG_RE.search(_fold_shell_line_continuations(sub.raw)) or TRIVIAL_TEST_FLAG_RE.search(" ".join([verb, *args_t])) or not _check_test_runner_args(verb, args_t, cur_dir, payload):
+        if not _is_canonical_cmd_path(verb, sub.raw_verb, cwd=eff_dir, payload=payload) or TRIVIAL_TEST_FLAG_RE.search(_fold_shell_line_continuations(sub.raw)) or TRIVIAL_TEST_FLAG_RE.search(" ".join([verb, *args_t])) or not _check_test_runner_args(verb, args_t, eff_dir, payload):
             return False
         if check_next and sub.next_delim in ("|", "|&", ";", "\n", "||", "&"):
             return False

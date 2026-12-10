@@ -143,13 +143,13 @@ def _shell_state_dir_write_violation(
 
 
 def _shell_plugin_or_sentinel_violation(
-    cmd: str, cmd_norm: str, sub_cmds: List[str], iter_subs: Any, same_subs: bool, cwd: str,
+    cmd: str, cmd_norm: str, sub_cmds: List[str], iter_subs: Any, same_subs: bool, cwd: str, payload: Dict[str, Any],
     wts: List[str], has_unverifiable: bool, p: Any, plugin_wt: bool, sentinel: str,
     mentions_state: bool, refs_state_dir: bool,
 ) -> Optional[str]:
-    """Classify remaining plugin-target or guard-sentinel violations as 'plugin', 'state', or None."""
-    from guard.path_guards import _is_guard_plugin_target
-    from guard.shell_tokens import _cmd_enters_guard_plugin_cwd
+    """Classify remaining plugin-target or guard-sentinel violations as 'plugin', 'git_ancestor', 'state', or None."""
+    from guard.path_guards import _is_guard_plugin_target, _is_guard_state_target, _target_is_ancestor_of_protected_guard
+    from guard.shell_tokens import SAFE_READONLY_SHELL_VERBS, _cmd_enters_guard_plugin_cwd
 
     plugin_unv = has_unverifiable and (
         bool(_GUARD_IMPORT_RE.search(cmd))
@@ -165,6 +165,12 @@ def _shell_plugin_or_sentinel_violation(
             or any(_is_guard_plugin_target(tok, cwd) for s in iter_subs for tok, is_redir, _ in s.raw_tokens if not is_redir)
         ):
             return "plugin"
+        if not mentions_state and not refs_state_dir and any(s.verb == "git" for s in iter_subs) and not any(
+            s.verb not in ({"git", "cd"} | SAFE_READONLY_SHELL_VERBS)
+            and any(_is_guard_state_target(tok, payload=payload, cwd=cwd) or _target_is_ancestor_of_protected_guard(tok, cwd, payload) for tok, _, _ in s.raw_tokens)
+            for s in iter_subs
+        ):
+            return "git_ancestor"
         return "state"
     return None
 
@@ -173,23 +179,24 @@ def _shell_guard_or_state_violation(
     cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any], wts: List[str], has_unverifiable: bool,
     *, parsed: Optional[Any] = None,
 ) -> Optional[str]:
-    """Pre-breaker guard-state & plugin self-protection check returning 'plugin', 'state', or None."""
+    """Pre-breaker guard-state & plugin self-protection check returning 'plugin', 'state', 'syntax', 'git_ancestor', or None."""
     from guard.path_guards import (
         _guard_state_sentinel, _has_shell_path_expansion, _is_guard_plugin_target,
         _is_guard_state_target, _is_in_allowed_scratch_dir, _resolve_cmd_target,
     )
+    from guard.root_allowlist import _UNQUOTED_REDIR_OUT_RE
     from guard.shell_targets import _is_mutating_or_wrapper_shell_subcmd
     from guard.shell_tokens import parse_shell_command
 
     p = parsed if parsed is not None else parse_shell_command(cmd)
     if p.has_nul_surr or p.has_ansi_c:
-        return "state"
+        return "syntax"
     same_subs = [s.raw for s in p.subcmds] == list(sub_cmds)
     iter_subs = p.subcmds if same_subs else tuple(s for sc in sub_cmds for s in parse_shell_command(sc).subcmds)
     has_dynamic_verb = any((s.raw_verb and ("$" in s.raw_verb or "`" in s.raw_verb)) or (not s.verb and ("$" in s.raw or "`" in s.raw)) for s in iter_subs)
     is_root = _is_root_orchestrator(payload, state)
     if is_root and (p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or has_dynamic_verb):
-        return "state"
+        return "syntax"
     if is_root and _is_root_safe_git_stage_commit_chain(cmd, p.cleaned, sub_cmds, cwd, payload, parsed=p):
         return None
 
@@ -200,20 +207,21 @@ def _shell_guard_or_state_violation(
     if any(_is_guard_state_target(wt, payload=payload, cwd=cwd) and not _is_guard_plugin_target(wt, cwd) and (wt != sentinel or mentions_state or ".agents/.state" in cmd_norm) for wt in wts):
         return "state"
     if any(_has_shell_path_expansion(wt) for wt in wts):
-        if any(k in cmd_lower for k in ("/tmp", "state.json", "state.lock", "orchestrator", ".agents", "/brain/")):
+        if any(k in cmd_lower for k in ("state.json", "state.lock", "orchestrator", ".agents", "/brain/")):
             return "state"
-        if is_root and any(("$" in wt or "`" in wt or "{" in wt) and not _is_in_allowed_scratch_dir(_resolve_cmd_target(wt, cwd), payload, state) for wt in wts):
-            return "state"
+        if "/tmp" in cmd_lower or (is_root and any(("$" in wt or "`" in wt or "{" in wt) and not _is_in_allowed_scratch_dir(_resolve_cmd_target(wt, cwd), payload, state) for wt in wts)):
+            return "syntax"
 
     fb_state_dir, agents_dir = (PROJECT_ROOT / ".agents" / ".state").resolve(), (PROJECT_ROOT / ".agents").resolve()
     art_raw = payload.get("artifactDirectoryPath")
     res_art, brain_root = _brain_dir_from_artifact(art_raw)
     refs_state_dir = _shell_cmd_references_state_dir(cmd, cmd_norm, cmd_lower, cwd, mentions_state, fb_state_dir, res_art, brain_root, art_raw)
 
+    has_redir_out = bool(p.redir_targets) or bool(_UNQUOTED_REDIR_OUT_RE.search(p.unquoted))
     mut_subs: Optional[List[Any]] = None
-    if (mentions_state and not has_unverifiable and ">" not in cmd) or (refs_state_dir and not has_unverifiable):
+    if (mentions_state and not has_unverifiable and not has_redir_out) or (refs_state_dir and not has_unverifiable):
         mut_subs = [s for s in iter_subs if _is_mutating_or_wrapper_shell_subcmd(s.raw, cwd=cwd, payload=payload, parsed_sub=s)]
-    if mentions_state and (has_unverifiable or ">" in cmd or bool(mut_subs)):
+    if mentions_state and (has_unverifiable or has_redir_out or bool(mut_subs)):
         return "state"
     if refs_state_dir and _shell_state_dir_write_violation(
         cmd, cmd_norm, sub_cmds, cwd, payload, state, wts, has_unverifiable, mentions_state, mut_subs, p, sentinel, fb_state_dir, agents_dir, res_art, brain_root
@@ -221,7 +229,7 @@ def _shell_guard_or_state_violation(
         return "state"
 
     return _shell_plugin_or_sentinel_violation(
-        cmd, cmd_norm, sub_cmds, iter_subs, same_subs, cwd, wts, has_unverifiable, p, plugin_wt, sentinel, mentions_state, refs_state_dir
+        cmd, cmd_norm, sub_cmds, iter_subs, same_subs, cwd, payload, wts, has_unverifiable, p, plugin_wt, sentinel, mentions_state, refs_state_dir
     )
 
 
@@ -341,6 +349,23 @@ def _check_tripped_circuit_breaker(
     return _cb_denial(cb, with_replan_hint=replan_count < MAX_REPLAN_ATTEMPTS), False
 
 
+def _stays_in_workspace_with_venv(cmd: str, cwd: str, roots: List[Path], payload: Dict[str, Any], cmd_parsed: Any) -> bool:
+    """Check _command_stays_in_workspace while permitting verified workspace venv runner symlinks."""
+    if _command_stays_in_workspace(cmd, cwd, roots, parsed=cmd_parsed):
+        return True
+    from guard.shell_tokens import _advance_effective_cwd, _is_workspace_venv_runner
+
+    eff, changed, parts = cwd, False, []
+    for sub in cmd_parsed.subcmds:
+        eff, is_cd, _ = _advance_effective_cwd(sub.raw, eff, parsed_sub=sub)
+        raw_part = sub.raw
+        if not is_cd and sub.raw_verb and _is_workspace_venv_runner(sub.raw_verb, cwd=eff, payload=payload) and sub.raw_verb in raw_part:
+            raw_part = raw_part.replace(sub.raw_verb, sub.verb, 1)
+            changed = True
+        parts.append((f" {sub.prec_delim} " if sub.prec_delim else "") + raw_part)
+    return changed and _command_stays_in_workspace("".join(parts), cwd, roots)
+
+
 def _handle_pre_tool_run_command(
     payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str, Any], roots: List[Path],
     deferred_actions: List[Callable[[], None]], guard_cmd: str, guard_cwd: str, guard_parsed: Any,
@@ -364,7 +389,7 @@ def _handle_pre_tool_run_command(
     if (allowed_files := _get_subagent_allowed_files(payload, state)) is not None:
         if allowlist_denial := _validate_shell_allowlist(cmd, sub_cmds, cwd, allowed_files, payload, allowlist_label="ALLOWED_FILES", parsed=cmd_parsed):
             return allowlist_denial
-    if not (_is_within_allowed_roots(cwd, roots) and _command_stays_in_workspace(cmd, cwd, roots, parsed=cmd_parsed)):
+    if not (_is_within_allowed_roots(cwd, roots) and _stays_in_workspace_with_venv(cmd, cwd, roots, payload, cmd_parsed)):
         return {"decision": "ask"}
     if budget_denial := _check_and_record_direct_budget(payload, "run_command", args, state, parsed=cmd_parsed):
         return budget_denial
@@ -469,6 +494,10 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
                 return {"decision": "deny", "reason": "[ORCHESTRATOR GUARD] Direct modification or staging of guard plugin files ('.agents/plugins/philharmonic_orchestra/' / '.agents/hooks.json') via shell is prohibited."}
             if violation == "state":
                 return {"decision": "deny", "reason": "[ORCHESTRATOR GUARD] Direct modification of guard state files ('orchestrator_state.json' / 'orchestrator_state.lock') via shell is prohibited."}
+            if violation == "syntax":
+                return {"decision": "deny", "reason": "[ORCHESTRATOR GUARD] Shell command uses disallowed syntax (ANSI-C quoting, command substitution, unclosed quotes/compounds, or dynamic expansion) that cannot be verified safely."}
+            if violation == "git_ancestor":
+                return {"decision": "deny", "reason": "[ORCHESTRATOR GUARD] Unverified or unsupported git subcommand targeting a repository ancestor directory is prohibited."}
 
         cb = _get_circuit_breaker(state, payload)
         pending_replan_commit = False
