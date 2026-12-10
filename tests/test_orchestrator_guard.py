@@ -608,14 +608,15 @@ class TestOrchestratorGuard(unittest.TestCase):
         ))
 
     def test_orchestrator_direct_read_budget_and_log_peeking_blocked(self) -> None:
-        file_a, file_b, file_c = (str(orchestrator_guard.PROJECT_ROOT / f"file_{x}.py") for x in ("a", "b", "c"))
-        self.assertEqual(self._pre("read_file", {"Path": file_a})["decision"], "allow")
-        self.assertEqual(self._pre("read_file", {"Path": file_b})["decision"], "allow")
-        self.assertEqual(self._pre("read_file", {"Path": file_a})["decision"], "allow")
+        file_a, file_b, file_c, file_d, file_e = (
+            str(orchestrator_guard.PROJECT_ROOT / f"file_{x}.py") for x in ("a", "b", "c", "d", "e")
+        )
+        for fp in (file_a, file_b, file_c, file_d, file_a):
+            self.assertEqual(self._pre("read_file", {"Path": fp})["decision"], "allow")
 
-        res_c = self._pre("read_file", {"Path": file_c})
-        self.assertEqual(res_c["decision"], "deny")
-        self.assertIn("Direct execution fast-path read budget", res_c["reason"])
+        res_e = self._pre("read_file", {"Path": file_e})
+        self.assertEqual(res_e["decision"], "deny")
+        self.assertIn("Direct execution fast-path read budget", res_e["reason"])
 
         fail_log = str(Path(self.artifact_dir) / "scratch" / "fail.log")
         transcript = str(Path(self.artifact_dir) / "transcript.jsonl")
@@ -1081,11 +1082,11 @@ class TestOrchestratorGuard(unittest.TestCase):
         self.assertFalse(receipt_verified.get("dirty"))
         self.assertTrue(receipt_verified.get("verified"))
 
-        for fname in ("remote_a.py", "remote_b.py"):
+        for fname in ("remote_a.py", "remote_b.py", "remote_c.py", "remote_d.py"):
             self.assertEqual(self._pre("view_file", {"AbsolutePath": str(orchestrator_guard.PROJECT_ROOT / fname)})["decision"], "allow")
-        r3 = self._pre("view_file", {"AbsolutePath": str(orchestrator_guard.PROJECT_ROOT / "remote_c.py")})
-        self.assertEqual(r3["decision"], "deny")
-        self.assertIn("Direct execution fast-path read budget", r3["reason"])
+        r5 = self._pre("view_file", {"AbsolutePath": str(orchestrator_guard.PROJECT_ROOT / "remote_e.py")})
+        self.assertEqual(r5["decision"], "deny")
+        self.assertIn("Direct execution fast-path read budget", r5["reason"])
 
     def test_redirection_splitting_and_regex_literal_paths_in_workspace(self) -> None:
         self.assertEqual(orchestrator_guard._split_shell_commands("git diff 2>&1"), ["git diff 2>&1"])
@@ -1698,18 +1699,18 @@ class TestOrchestratorGuard(unittest.TestCase):
                 self.assertEqual(self._pre("read_file", {"Path": f})["decision"], "allow")
 
             big_p = orchestrator_guard.PROJECT_ROOT / "tmp_big_sliced.txt"
-            big_p.write_text("\n".join(f"line {j}" for j in range(1, 601)) + "\n", encoding="utf-8")
+            big_p.write_text("\n".join(f"line {j}" for j in range(1, 701)) + "\n", encoding="utf-8")
             big_path = str(big_p)
             file_paths.append(big_path)
 
-            self.assertEqual(self._pre("read_file", {"Path": big_path, "StartLine": 1, "EndLine": 200})["decision"], "allow")
-            res_slice2 = self._pre("read_file", {"Path": big_path, "StartLine": 201, "EndLine": 400})
+            self.assertEqual(self._pre("read_file", {"Path": big_path, "StartLine": 1, "EndLine": 300})["decision"], "allow")
+            res_slice2 = self._pre("read_file", {"Path": big_path, "StartLine": 301, "EndLine": 600})
             self.assertEqual(res_slice2["decision"], "deny")
             self.assertIn("Direct execution fast-path read budget", res_slice2["reason"])
-            self.assertIn("400 lines", res_slice2["reason"])
+            self.assertIn("600 lines", res_slice2["reason"])
 
             huge_p = orchestrator_guard.PROJECT_ROOT / "tmp_huge_bytes.txt"
-            huge_p.write_text("A" * 20000 + "\n", encoding="utf-8")
+            huge_p.write_text("A" * 26000 + "\n", encoding="utf-8")
             huge_path = str(huge_p)
             file_paths.append(huge_path)
 
@@ -1719,7 +1720,7 @@ class TestOrchestratorGuard(unittest.TestCase):
 
             res_huge = self._pre("read_file", {"Path": huge_path})
             self.assertEqual(res_huge["decision"], "deny")
-            self.assertIn("16384 bytes", res_huge["reason"])
+            self.assertIn("24576 bytes", res_huge["reason"])
 
             for _ in range(15):
                 self.assertEqual(self._pre("list_dir", {"Path": str(orchestrator_guard.PROJECT_ROOT)})["decision"], "allow")
@@ -4933,6 +4934,82 @@ class TestOrchestratorGuard(unittest.TestCase):
         res_s = self._pre("run_command", {"CommandLine": "echo {} > orchestrator_state.json"}, base=root_p)
         self.assertEqual(res_s["decision"], "deny")
         self.assertIn("guard state files", res_s["reason"])
+
+    def test_p2_skill_slimming_and_advanced_patterns_reference(self) -> None:
+        skill_dir = orchestrator_guard.PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra" / "skills" / "philharmonic"
+        skill_path = skill_dir / "SKILL.md"
+        ref_path = skill_dir / "references" / "advanced_patterns.md"
+
+        skill_text = skill_path.read_text(encoding="utf-8")
+        self.assertLessEqual(len(skill_text.splitlines()), 140)
+        self.assertIn("references/advanced_patterns.md", skill_text)
+
+        sec3 = skill_text.split("## 3. Structured Subagent Prompt Contract", 1)[1].split("## 4.", 1)[0]
+        self.assertNotIn(";", sec3)
+
+        self.assertTrue(ref_path.exists())
+        ref_text = ref_path.read_text(encoding="utf-8")
+        self.assertIn("## Best of N", ref_text)
+        self.assertIn("## Council of Models", ref_text)
+
+        root_p = self._brain_payload("p2-skill-ref", root="p2_skill/brain", lastUserInput="/philharmonic check ref")
+        orchestrator_guard._cli_activate(root_p)
+        res = self._pre("read_file", {"Path": str(ref_path)}, base=root_p)
+        self.assertEqual(res["decision"], "allow")
+        st = self._load_st(root_p)
+        self.assertEqual(st.get("direct_budget", {}), {})
+
+    def test_p2_long_session_context_checkpoint_nudge(self) -> None:
+        root_p = self._brain_payload("p2-ckpt-root", root="p2_ckpt/brain", lastUserInput="/philharmonic long session")
+        orchestrator_guard._cli_activate(root_p)
+
+        for idx in range(24):
+            orchestrator_guard.register_subagent(root_p, f"sub-ckpt-{idx}", "scout", "flash_lite")
+        self.assertEqual(self._pre_inv(base=root_p, invocationNum=199), {})
+
+        orchestrator_guard.register_subagent(root_p, "sub-ckpt-24", "scout", "flash_lite")
+        nudge_25 = self._pre_inv(base=root_p, invocationNum=199)
+        self.assertIn("injectSteps", nudge_25)
+        msg_25 = nudge_25["injectSteps"][0]["ephemeralMessage"]
+        self.assertIn("Long-session context checkpoint", msg_25)
+        self.assertIn("25 subagents", msg_25)
+
+        self.assertEqual(self._pre_inv(base=root_p, invocationNum=199), {})
+
+        for idx in range(25, 50):
+            orchestrator_guard.register_subagent(root_p, f"sub-ckpt-{idx}", "scout", "flash_lite")
+        nudge_50 = self._pre_inv(base=root_p, invocationNum=199)
+        self.assertIn("injectSteps", nudge_50)
+        self.assertIn("50 subagents", nudge_50["injectSteps"][0]["ephemeralMessage"])
+
+        nudge_200 = self._pre_inv(base=root_p, invocationNum=200)
+        self.assertIn("injectSteps", nudge_200)
+        self.assertIn("200 invocations", nudge_200["injectSteps"][0]["ephemeralMessage"])
+
+        self.assertEqual(self._pre_inv(base=root_p, invocationNum=201), {})
+        self.assertEqual(
+            self._pre("read_file", {"Path": str(orchestrator_guard.PROJECT_ROOT / "nonexistent_p2.py")}, base=root_p)["decision"],
+            "allow",
+        )
+
+    def test_p2_bounded_slice_read_budget_relief(self) -> None:
+        big_p = orchestrator_guard.PROJECT_ROOT / "tmp_p2_550_lines.txt"
+        extra_p = orchestrator_guard.PROJECT_ROOT / "tmp_p2_extra_lines.txt"
+        big_p.write_text("\n".join(f"row {i}" for i in range(1, 551)) + "\n", encoding="utf-8")
+        extra_p.write_text("\n".join(f"extra {i}" for i in range(1, 101)) + "\n", encoding="utf-8")
+        try:
+            for start, end in ((1, 200), (201, 400), (401, 550)):
+                res = self._pre("read_file", {"Path": str(big_p), "StartLine": start, "EndLine": end})
+                self.assertEqual(res["decision"], "allow", f"Slice {start}..{end} denied: {res}")
+
+            res_over = self._pre("read_file", {"Path": str(extra_p), "StartLine": 1, "EndLine": 100})
+            self.assertEqual(res_over["decision"], "deny")
+            self.assertIn("Direct execution fast-path read budget", res_over["reason"])
+            self.assertIn("600 lines", res_over["reason"])
+        finally:
+            for p in (big_p, extra_p):
+                if p.exists():
+                    p.unlink()
 
 
 if __name__ == "__main__":

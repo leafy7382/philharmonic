@@ -6,9 +6,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from guard.constants import (
-    ALLOWED_SYSTEM_PATH_PREFIXES, ISOLATED_WORKSPACES, MAX_CONSECUTIVE_FAILURES,
-    PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT, SCRATCH_ONLY_SUBAGENT_TYPES, SLASH_COMMAND_RE,
-    STRICT_READONLY_SUBAGENT_TYPES, SUBAGENT_SPAWN_RE, UUID_RE, infer_subagent_tier,
+    ALLOWED_SYSTEM_PATH_PREFIXES, CONTEXT_CHECKPOINT_INVOCATION_INTERVAL, CONTEXT_CHECKPOINT_SPAWN_INTERVAL,
+    ISOLATED_WORKSPACES, MAX_CONSECUTIVE_FAILURES, MAX_STATE_LIST_ENTRIES, PENDING_SPAWN_TTL_SECONDS,
+    PROJECT_ROOT, SCRATCH_ONLY_SUBAGENT_TYPES, SLASH_COMMAND_RE, STRICT_READONLY_SUBAGENT_TYPES,
+    SUBAGENT_SPAWN_RE, UUID_RE, infer_subagent_tier,
 )
 from guard.state_store import _current_invocation_key, _has_other_locked_path, _load_state, _save_state, _state_file_path, state_transaction
 
@@ -586,33 +587,31 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
             inv_num, budget_map = payload.get("invocationNum"), state.get("direct_budget")
             if inv_num is not None and inv_num not in (0, "0"):
                 prev_inv = state.get("current_invocation_num")
-                if prev_inv != inv_num:
-                    state["current_invocation_num"], changed = inv_num, True
+                if prev_inv != inv_num: state["current_invocation_num"], changed = inv_num, True
                 if isinstance(budget_map, dict):
                     for bkey in (str(inv_num), "0"):
-                        if budget_map.pop(bkey, None) is not None:
-                            changed = True
+                        if budget_map.pop(bkey, None) is not None: changed = True
                 if inv_num in (1, "1") or (prev_inv is not None and str(prev_inv) != str(inv_num)):
                     from guard.state_store import _get_circuit_breaker
-
                     cb = _get_circuit_breaker(state, payload)
                     if cb.get("failure_streak") or cb.get("tripped") or cb.get("replan_count"):
-                        cb.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0})
-                        changed = True
-            elif isinstance(budget_map, dict) and budget_map.pop("0", None) is not None:
-                changed = True
-            if changed:
-                _save_state(payload, state)
+                        cb.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0}); changed = True
+            elif isinstance(budget_map, dict) and budget_map.pop("0", None) is not None: changed = True
+            spawn_cnt, cur_inv = len(state.get("subagents") or {}), int(state.get("current_invocation_num", 0) or 0)
+            new_ms = [m for m in (f"s:{spawn_cnt // CONTEXT_CHECKPOINT_SPAWN_INTERVAL}" if spawn_cnt >= CONTEXT_CHECKPOINT_SPAWN_INTERVAL else "", f"i:{cur_inv // CONTEXT_CHECKPOINT_INVOCATION_INTERVAL}" if cur_inv >= CONTEXT_CHECKPOINT_INVOCATION_INTERVAL else "") if m]
+            nudged = state.setdefault("context_checkpoint_milestones", [])
+            if unseen := [m for m in new_ms if m not in nudged]:
+                nudged[:] = (nudged + unseen)[-MAX_STATE_LIST_ENTRIES:]; changed = True
+            if changed: _save_state(payload, state)
+            if unseen: return {"injectSteps": [{"ephemeralMessage": f"[ORCHESTRATOR GUARD] Long-session context checkpoint ({spawn_cnt} subagents, {cur_inv} invocations). Consider writing a scratch handoff artifact or running /compact to control token growth."}]}
             return {}
 
         sub_entry = (state.get("subagents") or {}).get(cid) if cid and isinstance(state.get("subagents"), dict) else None
         dispatch_epoch = max((int(m.get("dispatch_epoch", 0) or 0) for m in (state.get("self_subagent_meta"), sub_entry) if isinstance(m, dict)), default=0)
         dedup_key = f"{cid}:d{dispatch_epoch}" if cid else _current_invocation_key(payload, state)
         reminded: List[str] = state.setdefault("isolation_reminded_invocations", [])
-        if dedup_key in reminded:
-            return {}
-        reminded.append(dedup_key)
-        _save_state(payload, state)
+        if dedup_key in reminded: return {}
+        reminded.append(dedup_key); _save_state(payload, state)
         return {"injectSteps": [{"ephemeralMessage": (
             "[ORCHESTRATOR GUARD] Subagent context isolation active: ignore root orchestrator delegation rules in SKILL.md. "
             "Execute only your assigned TASK and RULES, and return strictly the 4-header REPORT FORMAT (STATUS, FILES_CHANGED, "
