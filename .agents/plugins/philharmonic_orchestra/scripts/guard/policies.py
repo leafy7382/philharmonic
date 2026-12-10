@@ -1,32 +1,15 @@
 """Tool-call policies, direct execution fast-path budget, and pre-tool validation."""
 from __future__ import annotations
 
-import os
+import os, re
 from pathlib import Path
-import re
 from typing import Any, Callable, Dict, List, Optional
 
-from guard.constants import (
-    DIR_LIST_TOOLS,
-    MAX_REPLAN_ATTEMPTS,
-    MUTATION_TOOLS,
-    PROJECT_ROOT,
-    REPLAN_HEADER_RE,
-    SEARCH_TOOLS,
-    get_model_for_tier,
-)
+from guard.constants import DIR_LIST_TOOLS, MAX_REPLAN_ATTEMPTS, MUTATION_TOOLS, PROJECT_ROOT, REPLAN_HEADER_RE, SEARCH_TOOLS, get_model_for_tier
 from guard.identity import (
-    _allowed_roots,
-    _bind_root_session_if_unset,
-    _command_stays_in_workspace,
-    _ensure_session_active,
-    _get_subagent_type,
-    _is_known_subagent,
-    _is_root_orchestrator,
-    _is_scratch_only_subagent,
-    _is_strict_readonly_subagent,
-    _is_within_allowed_roots,
-    _preclaim_subagent_meta,
+    _allowed_roots, _bind_root_session_if_unset, _command_stays_in_workspace, _ensure_session_active,
+    _get_subagent_type, _is_known_subagent, _is_root_orchestrator, _is_scratch_only_subagent,
+    _is_strict_readonly_subagent, _is_within_allowed_roots, _preclaim_subagent_meta,
 )
 from guard.state_store import _get_circuit_breaker, _get_test_receipt, _load_state, _save_state, _state_file_path, state_transaction
 
@@ -38,18 +21,7 @@ _GUARD_IMPORT_RE = re.compile(
     r"|(?:^|\s)-[A-Za-z]*m\s*(?:guard|orchestrator_guard|state_store|model_tiers|cli)\b)"
 )
 _AGENTS_STATE_REF_RE = re.compile(r"(?:^|[\s'\"/(=])\.agents(?:/(?:\.state|\*|\.\S*)|(?=$|[\s'\"/;)|&]))")
-_UNQUOTED_REDIR_OUT_RE = re.compile(r"(?:^|[^<])(?:[0-9]*>(?!&\d|\s*/dev/null(?=$|[\s;|&)]))|&>|>>|>\|)")
 _PLUGIN_MARKERS = ("hooks.json", "philharmonic_orchestra", ".agents/plugins", ".agents/hooks.json")
-
-
-def _is_under_root(path_str: str, root: Optional[Path]) -> bool:
-    if root is None:
-        return False
-    try:
-        rp = Path(os.path.expanduser(path_str)).resolve()
-        return rp == root or root in rp.parents
-    except (OSError, ValueError):
-        return False
 
 
 def _exact_impl_plugin_file_allowed(guard_target: str, payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
@@ -95,7 +67,7 @@ def _is_root_safe_git_stage_commit_chain(
 ) -> bool:
     """Return True if cmd is a clean git add/commit/inspection chain on Root with no state or shell escapes."""
     from guard.path_guards import _is_guard_plugin_cwd, _is_staging_or_tmp_path
-    from guard.root_allowlist import _CANONICAL_GIT_BINS, _is_safe_git_stage_or_commit
+    from guard.root_allowlist import _CANONICAL_GIT_BINS, _UNQUOTED_REDIR_OUT_RE, _is_safe_git_stage_or_commit, _is_under_root
     from guard.shell_targets import _is_safe_readonly_git_tokens
     from guard.shell_tokens import parse_shell_command
 
@@ -129,7 +101,7 @@ def _shell_targets_guard_or_state(
         _has_shell_path_expansion, _is_guard_plugin_target, _is_guard_state_target,
         _is_in_allowed_scratch_dir, _resolve_cmd_target,
     )
-    from guard.root_allowlist import _is_safe_scratch_shell_subcmd
+    from guard.root_allowlist import _UNQUOTED_REDIR_OUT_RE, _is_safe_scratch_python_script_invocation, _is_safe_scratch_shell_subcmd, _is_under_root
     from guard.shell_targets import _is_mutating_or_wrapper_shell_subcmd
     from guard.shell_tokens import _cmd_enters_guard_plugin_cwd, parse_shell_command
 
@@ -189,7 +161,12 @@ def _shell_targets_guard_or_state(
     if mentions_state and (has_unverifiable or ">" in cmd or bool(mut_subs)):
         return True
     if refs_state_dir:
-        if has_unverifiable or (mut_subs and not all(_is_safe_scratch_shell_subcmd(s.raw, cwd, payload, state, parsed_sub=s) for s in mut_subs)):
+        safe_scratch_py = False
+        if has_unverifiable:
+            safe_scratch_py = _is_safe_scratch_python_script_invocation(cmd, sub_cmds, cwd, payload, state, mentions_state, parsed=p)
+            if not safe_scratch_py:
+                return True
+        if mut_subs and not safe_scratch_py and not all(_is_safe_scratch_shell_subcmd(s.raw, cwd, payload, state, parsed_sub=s) for s in mut_subs):
             return True
         for wt in wts:
             if _has_shell_path_expansion(wt):
@@ -283,7 +260,7 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
             if _is_guard_state_target(gt, payload=payload):
                 return {"decision": "deny", "reason": f"[ORCHESTRATOR GUARD] Direct modification of guard state file '{Path(gt).name}' is prohibited."}
             if gt and _is_guard_plugin_target(gt) and not _exact_impl_plugin_file_allowed(gt, payload, state):
-                return {"decision": "deny", "reason": f"[ORCHESTRATOR GUARD] Direct modification of guard plugin file '{Path(gt).name}' is prohibited."}
+                return {"decision": "deny", "reason": f"[ORCHESTRATOR GUARD] Direct modification of guard plugin file '{Path(gt).name}' is prohibited. Delegate to an 'implementer' subagent with the exact file path listed in ALLOWED_FILES."}
         elif tool_name == "run_command":
             from guard.shell_targets import _extract_shell_write_targets
             from guard.shell_tokens import parse_shell_command
@@ -432,7 +409,7 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 _COMPAT_MODULES = (
     ("guard.shell_tokens", frozenset({"_cmd_enters_guard_plugin_cwd", "_extract_shell_redir_targets", "_has_nul_or_surrogate_input", "_has_unquoted_cmd_subst", "_is_declared_eval_command", "_is_safe_git_inspection_command", "_is_trivial_eval_command", "_preprocess_shell_heredocs_and_comments", "_split_shell_commands", "_split_shell_tokens_raw_with_meta", "_strip_redir_tokens_with_meta", "_strip_shell_quoted_literals", "_unwrap_shell_command_tokens_with_raw"})),
-    ("guard.subagent_policy", frozenset({"_check_and_record_direct_budget", "_compute_prompt_hash", "_expand_swarm_worker_names", "_handle_define_subagent", "_handle_invoke_subagent", "_handle_manage_subagents", "_handle_run_workflow", "_handle_send_message", "_handle_swarm", "_parse_cohort_header", "_parse_mode_header", "_parse_eval_cmd_header", "_parse_allowed_files_header"})),
+    ("guard.subagent_policy", frozenset({"_UNQUOTED_REDIR_OUT_RE", "_check_and_record_direct_budget", "_compute_prompt_hash", "_expand_swarm_worker_names", "_handle_define_subagent", "_handle_invoke_subagent", "_handle_manage_subagents", "_handle_run_workflow", "_handle_send_message", "_handle_swarm", "_is_safe_scratch_python_script_invocation", "_is_under_root", "_parse_cohort_header", "_parse_mode_header", "_parse_eval_cmd_header", "_parse_allowed_files_header"})),
     ("guard.path_guards", frozenset({"_extract_any_path_arg", "_extract_target_path", "_get_subagent_allowed_files", "_has_shell_path_expansion", "_is_allowed_research_scratch_write", "_is_artifact_path", "_is_guard_plugin_cwd", "_is_guard_plugin_target", "_is_guard_state_target", "_is_in_allowed_scratch_dir", "_is_staging_or_tmp_path", "_is_target_in_allowed_files", "_is_tmp_path", "_resolve_cmd_target"})),
     ("guard.root_allowlist", frozenset({"_CANONICAL_GIT_BINS", "_has_unsafe_ansi_c_literal", "_is_readonly_subagent_allowlisted_command", "_is_root_allowlisted_command", "_is_safe_git_stage_or_commit", "_is_safe_scratch_shell_subcmd"})),
     ("guard.shell_targets", frozenset({"_extract_shell_write_targets", "_is_mutating_or_wrapper_shell_subcmd", "_is_safe_readonly_git_tokens", "_validate_shell_allowlist"})),

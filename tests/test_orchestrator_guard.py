@@ -4542,6 +4542,270 @@ class TestOrchestratorGuard(unittest.TestCase):
             )
             self.assertEqual(res_rep["decision"], "allow")
 
+    def test_p0_1_subagent_reading_skill_md_first_does_not_hijack_root(self) -> None:
+        import guard.identity as identity_mod
+
+        skill_path = str(
+            orchestrator_guard.PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra" / "skills" / "philharmonic" / "SKILL.md"
+        )
+
+        # Case 1: Subagent claims sibling pending_spawns when its first tool call is read_file(SKILL.md)
+        root_dir = "p0_1/brain"
+        parent_p = self._brain_payload("parent-p0-1", root=root_dir, lastUserInput="/philharmonic start")
+        orchestrator_guard._cli_activate(parent_p)
+        inv_res = self._pre(
+            "invoke_subagent",
+            self._sub_args(
+                "implementer",
+                "Worker",
+                "flash",
+                "TASK: Edit src/p0_a.py.\nALLOWED_FILES: src/p0_a.py\nRULES:\n1. Edit src/p0_a.py.\nREPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: src/p0_a.py\nVERIFICATION: ok\nNOTES: ok",
+            ),
+            call_id="spawn-p0-1",
+            base=parent_p,
+        )
+        self.assertEqual(inv_res["decision"], "allow")
+
+        sub_p = self._brain_payload("sub-p0-1", root=root_dir)
+        sub_p.pop("lastUserInput", None)
+        res_skill_read = self._pre("read_file", {"Path": skill_path}, base=sub_p)
+        self.assertEqual(res_skill_read["decision"], "allow")
+        sub_st = self._load_st(sub_p)
+        self.assertIsNotNone(sub_st.get("self_subagent_meta"))
+        self.assertNotEqual(sub_st.get("root_conversation_id"), "sub-p0-1")
+        self.assertFalse(identity_mod._is_root_orchestrator(sub_p, sub_st))
+        self.assertEqual(sub_st.get("direct_budget"), {})
+
+        # Case 2: Isolated brain with no sibling visible, fallback via transcript contract
+        iso_dir = Path(self.temp_dir.name) / "iso_brain" / "sub-iso-p0-1"
+        logs_dir = iso_dir / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        transcript_file = logs_dir / "transcript.jsonl"
+        transcript_file.write_text(
+            json.dumps({"type": "SYSTEM", "content": "init"})
+            + "\n"
+            + json.dumps({
+                "type": "USER_INPUT",
+                "content": "TASK: Inspect module.\nALLOWED_FILES: NONE\nRULES:\n1. Read files.\nREPORT FORMAT:\nSTATUS: COMPLETED\nNOTES: ok",
+            })
+            + "\n",
+            encoding="utf-8",
+        )
+        iso_p = dict(self.base_payload, conversationId="sub-iso-p0-1", artifactDirectoryPath=str(iso_dir))
+        iso_p.pop("lastUserInput", None)
+        self.assertTrue(identity_mod._transcript_starts_with_subagent_contract(iso_p))
+        self.assertFalse(identity_mod._is_slash_command_triggered(self._payload(tool="read_file", args={"Path": skill_path}, base=iso_p)))
+        self.assertFalse(identity_mod._is_slash_command_triggered(self._payload(tool="lookup_skill", args={"skill_name": "philharmonic"}, base=iso_p)))
+        self.assertEqual(self._pre("read_file", {"Path": skill_path}, base=iso_p)["decision"], "allow")
+        iso_st = self._load_st(iso_p)
+        self.assertTrue(iso_st.get("is_subagent_session"))
+        self.assertNotEqual(iso_st.get("root_conversation_id"), "sub-iso-p0-1")
+        self.assertFalse(identity_mod._is_root_orchestrator(iso_p, iso_st))
+        self.assertEqual(iso_st.get("direct_budget"), {})
+
+        # Case 3: isSubagent=True reading SKILL.md
+        flag_p = self._brain_payload("sub-flag-p0-1", root="flag_brain")
+        flag_p["isSubagent"] = True
+        self.assertFalse(identity_mod._is_slash_command_triggered(self._payload(tool="read_file", args={"Path": skill_path}, base=flag_p)))
+        self.assertEqual(self._pre("read_file", {"Path": skill_path}, base=flag_p)["decision"], "allow")
+        flag_st = self._load_st(flag_p)
+        self.assertNotEqual(flag_st.get("root_conversation_id"), "sub-flag-p0-1")
+        self.assertEqual(flag_st.get("direct_budget"), {})
+
+        # Fail-closed transcript checks: /philharmonic in initial USER_INPUT or corrupt transcript -> False
+        slash_tr = Path(self.temp_dir.name) / "slash_tr.jsonl"
+        slash_tr.write_text(json.dumps({"type": "USER_INPUT", "content": "/philharmonic TASK: x\nRULES:\n1. y"}) + "\n", encoding="utf-8")
+        self.assertFalse(identity_mod._transcript_starts_with_subagent_contract({"transcriptPath": str(slash_tr)}))
+        bad_tr = Path(self.temp_dir.name) / "bad_tr.jsonl"
+        bad_tr.write_text("{broken json\n", encoding="utf-8")
+        self.assertFalse(identity_mod._transcript_starts_with_subagent_contract({"transcriptPath": str(bad_tr)}))
+
+    def test_p0_2_report_length_2400_and_stop_block_streak_cap(self) -> None:
+        import guard.constants as guard_constants
+
+        self.assertEqual(guard_constants.MAX_SUBAGENT_REPORT_CHARS, 2400)
+        self.assertEqual(guard_constants.MAX_CONSECUTIVE_STOP_BLOCKS, 2)
+
+        # Report length between 1601 and 2400 passes validate_subagent_report, Stop, and send_message; > 2400 rejected
+        prefix = "STATUS: COMPLETED\nFILES_CHANGED: src/a.py\nVERIFICATION: pytest passed\nNOTES: "
+        report_1800 = prefix + ("x" * (1800 - len(prefix)))
+        report_2400 = prefix + ("x" * (2400 - len(prefix)))
+        report_2401 = prefix + ("x" * (2401 - len(prefix)))
+        self.assertIsNone(orchestrator_guard.validate_subagent_report(report_1800))
+        self.assertIsNone(orchestrator_guard.validate_subagent_report(report_2400))
+        self.assertIsNotNone(orchestrator_guard.validate_subagent_report(report_2401))
+
+        root_p = self._brain_payload("root-p0-2", lastUserInput="/philharmonic test p0-2")
+        orchestrator_guard._cli_activate(root_p)
+        self._reg_sub("implementer", "sub-rep-2400", "flash", payload=root_p)
+        sub_p = dict(root_p, conversationId="sub-rep-2400", isSubagent=True)
+
+        self.assertEqual(self._pre("send_message", {"Recipient": "parent", "Message": report_1800}, base=sub_p)["decision"], "allow")
+        self.assertEqual(self._pre("send_message", {"Recipient": "parent", "Message": report_2401}, base=sub_p)["decision"], "deny")
+        self.assertEqual(self._stop(report_1800, base=sub_p, executionNum=1)["decision"], "allow")
+
+        # Report gate consecutive Stop blocks: blocks twice (exec 1, 2), allows on 3rd (exec 3); new invocation resets cap
+        self._reg_sub("implementer", "sub-rep-cap", "flash", payload=root_p)
+        cap_sub = dict(root_p, conversationId="sub-rep-cap", isSubagent=True, invocationNum=1)
+        self.assertEqual(self._stop("Bad prose report without headers.", base=cap_sub, executionNum=1)["decision"], "continue")
+        self.assertEqual(self._stop("Still missing headers.", base=cap_sub, executionNum=2)["decision"], "continue")
+        self.assertEqual(self._stop("Still missing headers on 3rd try.", base=cap_sub, executionNum=3)["decision"], "allow")
+        self.assertEqual(self._stop("Bad prose on new invocation.", base=cap_sub, invocationNum=2, executionNum=4)["decision"], "continue")
+
+        # Receipt gate consecutive Stop blocks: blocks twice (exec 1, 2), allows on 3rd (exec 3); mutation_epoch bump resets cap
+        self._seed_state(root_p, test_receipt={"dirty": True, "verified": False, "last_mutated_file": "src/a.py", "last_test_cmd": "", "mutation_epoch": 1})
+        self.assertEqual(self._stop(base=root_p, executionNum=10)["decision"], "continue")
+        self.assertEqual(self._stop(base=root_p, executionNum=11)["decision"], "continue")
+        self.assertEqual(self._stop(base=root_p, executionNum=12)["decision"], "allow")
+        self._seed_state(root_p, test_receipt={"dirty": True, "verified": False, "last_mutated_file": "src/a.py", "last_test_cmd": "", "mutation_epoch": 2})
+        self.assertEqual(self._stop(base=root_p, executionNum=13)["decision"], "continue")
+
+        # Worktree cleanup and tamper diff gates remain uncapped across > 2 attempts
+        self._reg_sub("implementer", "sub-uncapped-wt", "flash", workspace="branch", payload=root_p)
+        self.assertEqual(self._stop(base=root_p, executionNum=20)["decision"], "continue")
+        self.assertEqual(self._stop(base=root_p, executionNum=21)["decision"], "continue")
+        self.assertEqual(self._stop(base=root_p, executionNum=22)["decision"], "continue")
+
+    def test_p0_3_scratch_python_script_and_plugin_denial_guidance(self) -> None:
+        root_p = self._brain_payload("root-p0-3", lastUserInput="/philharmonic test p0-3")
+        orchestrator_guard._cli_activate(root_p)
+        scratch_dir = Path(root_p["artifactDirectoryPath"]) / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+
+        benign_py = scratch_dir / "helper.py"
+        benign_py.write_text("print('ok')\n", encoding="utf-8")
+        data_json = scratch_dir / "data.json"
+        data_json.write_text("{}\n", encoding="utf-8")
+
+        self._reg_sub("implementer", "impl-p0-3", "flash", payload=root_p)
+        impl_p = dict(root_p, conversationId="impl-p0-3", isSubagent=True)
+
+        # Implementer running clean scratch python script succeeds
+        self.assertEqual(self._pre("run_command", {"CommandLine": f"python3 {benign_py} {data_json}"}, base=impl_p)["decision"], "allow")
+
+        # Root running clean scratch python script gets closed-world allowlist denial (NOT guard-state denial)
+        res_root_py = self._pre("run_command", {"CommandLine": f"python3 {benign_py}"}, base=root_p)
+        self.assertEqual(res_root_py["decision"], "deny")
+        self.assertIn("closed-world allowlist", res_root_py["reason"])
+        self.assertNotIn("Direct modification of guard state files", res_root_py["reason"])
+
+        # Unsafe scratch scripts or python3 -c touching /brain/ remain strictly denied
+        evil_state_py = scratch_dir / "evil_state.py"
+        evil_state_py.write_text("open('orchestrator_state.json').read()\n", encoding="utf-8")
+        evil_hooks_py = scratch_dir / "evil_hooks.py"
+        evil_hooks_py.write_text("p = 'hooks.json'\n", encoding="utf-8")
+        for bad_cmd in (
+            f"python3 {evil_state_py}",
+            f"python3 {evil_hooks_py}",
+            f"python3 -c \"print('{scratch_dir}')\"",
+            f"python3 {benign_py} > {scratch_dir}/out.txt",
+            f"python3 {benign_py} && echo hi",
+            f"python3 {scratch_dir}/missing.py",
+            f"python3 {benign_py} {Path(root_p['artifactDirectoryPath']) / 'orchestrator_state.json'}",
+        ):
+            res_bad = self._pre("run_command", {"CommandLine": bad_cmd}, base=impl_p)
+            self.assertEqual(res_bad["decision"], "deny", f"Should deny {bad_cmd}: {res_bad}")
+
+        # Guard plugin denial keeps prefix and adds actionable implementer delegation guidance
+        plugin_policies = str(orchestrator_guard.PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra" / "scripts" / "guard" / "policies.py")
+        res_plugin = self._pre("edit_file", {"Path": plugin_policies, "Target": "a", "Replacement": "b"}, base=root_p)
+        self.assertEqual(res_plugin["decision"], "deny")
+        self.assertIn("Direct modification of guard plugin file 'policies.py' is prohibited.", res_plugin["reason"])
+        self.assertIn("implementer", res_plugin["reason"])
+        self.assertIn("ALLOWED_FILES", res_plugin["reason"])
+
+    def test_p0_4_system_message_transcript_and_empty_last_user_input(self) -> None:
+        import guard.identity as identity_mod
+
+        root_dir = "p0_4/brain"
+        decoy_cid = "11111111-1111-4111-8111-111111111111"
+        parent_cid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        child_cid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        skill_rel = ".agents/plugins/philharmonic_orchestra/skills/philharmonic/SKILL.md"
+        skill_path = str(orchestrator_guard.PROJECT_ROOT / skill_rel)
+
+        decoy_p = self._brain_payload(decoy_cid, root=root_dir, lastUserInput="/philharmonic decoy")
+        orchestrator_guard._cli_activate(decoy_p)
+        self._pre(
+            "invoke_subagent",
+            self._sub_args("scout", "Decoy", "flash_lite", "TASK: Decoy.\nALLOWED_FILES: NONE\nRULES:\n1. Look.\nREPORT FORMAT:\nSTATUS: COMPLETED\nNOTES: ok"),
+            call_id="decoy-call",
+            base=decoy_p,
+        )
+
+        parent_p = self._brain_payload(parent_cid, root=root_dir, lastUserInput="/philharmonic parent")
+        orchestrator_guard._cli_activate(parent_p)
+        inv_res = self._pre(
+            "invoke_subagent",
+            self._sub_args(
+                "implementer",
+                "SkillEditor",
+                "flash",
+                f"TASK: Update SKILL.md.\nALLOWED_FILES: {skill_rel}\nRULES:\n1. Edit SKILL.md.\nREPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: {skill_rel}\nVERIFICATION: pytest\nNOTES: ok",
+            ),
+            call_id="parent-call",
+            base=parent_p,
+        )
+        self.assertEqual(inv_res["decision"], "allow")
+
+        child_p = self._brain_payload(child_cid, root=root_dir, lastUserInput="")
+        child_p.pop("isSubagent", None)
+        logs_dir = Path(child_p["artifactDirectoryPath"]) / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "transcript.jsonl").write_text(
+            json.dumps({
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    f"[Message] timestamp=2026-12-10T05:38:16Z sender={parent_cid} priority=MESSAGE_PRIORITY_HIGH "
+                    f"content=TASK: Update SKILL.md.\nALLOWED_FILES: {skill_rel}\nRULES:\n1. Edit SKILL.md.\n"
+                    f"REPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: {skill_rel}\nVERIFICATION: pytest\nNOTES: ok"
+                ),
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+        self.assertEqual(identity_mod._extract_subagent_transcript_info(child_p), (True, parent_cid))
+        self.assertTrue(identity_mod._transcript_starts_with_subagent_contract(child_p))
+        self.assertFalse(identity_mod._is_non_subagent_user_session(child_p, {}))
+        self.assertEqual(self._pre("read_file", {"Path": skill_path}, base=child_p)["decision"], "allow")
+
+        child_st = self._load_st(child_p)
+        self.assertEqual((child_st.get("self_subagent_meta") or {}).get("parent_conversation_id"), parent_cid)
+        self.assertNotEqual(child_st.get("root_conversation_id"), child_cid)
+        self.assertFalse(identity_mod._is_root_orchestrator(child_p, child_st))
+        self.assertEqual(self._pre("edit_file", {"Path": skill_path, "Target": "a", "Replacement": "b"}, base=child_p)["decision"], "allow")
+
+        other_plugin = str(orchestrator_guard.PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra" / "scripts" / "guard" / "policies.py")
+        self.assertEqual(self._pre("edit_file", {"Path": other_plugin, "Target": "a", "Replacement": "b"}, base=child_p)["decision"], "deny")
+
+    def test_p0_5_post_tool_invoke_subagent_pairs_conversation_id_from_tool_output(self) -> None:
+        root_dir = "p0_5/brain"
+        parent_cid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+        child_cid = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        parent_p = self._brain_payload(parent_cid, root=root_dir, lastUserInput="/philharmonic pair")
+        orchestrator_guard._cli_activate(parent_p)
+        sub_args = self._sub_args(
+            "implementer",
+            "Worker",
+            "flash",
+            "TASK: Edit src/p0_5.py.\nALLOWED_FILES: src/p0_5.py\nRULES:\n1. Edit src/p0_5.py.\nREPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: src/p0_5.py\nVERIFICATION: pytest\nNOTES: ok",
+        )
+        self.assertEqual(self._pre("invoke_subagent", sub_args, call_id="spawn-p0-5", base=parent_p)["decision"], "allow")
+        self.assertEqual(len(self._load_st(parent_p).get("pending_spawns") or []), 1)
+
+        self._post(
+            "invoke_subagent",
+            sub_args,
+            call_id="spawn-p0-5",
+            base=parent_p,
+            toolOutput=json.dumps({"message": "Created the following subagent", "conversationId": child_cid}),
+        )
+        parent_st = self._load_st(parent_p)
+        self.assertIn(child_cid, parent_st.get("subagents") or {})
+        self.assertEqual(parent_st["subagents"][child_cid]["type"], "implementer")
+        self.assertEqual(parent_st["subagents"][child_cid]["status"], "active")
+        self.assertEqual(parent_st.get("pending_spawns"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

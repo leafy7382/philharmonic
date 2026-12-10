@@ -1,82 +1,31 @@
 """Subagent dispatch/messaging/swarm policies, direct execution fast-path budget, and workflow validation."""
 from __future__ import annotations
 
-import json
-import os
+import json, os, re, time
 from pathlib import Path
-import re
-import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from guard.constants import (
-    ALLOWED_BEST_OF_N_TIERS,
-    ALLOWED_COUNCIL_PROPOSER_TIERS,
-    ALLOWED_HIGH_REASONING_TIERS,
-    ALLOWED_STANDARD_SUBAGENT_TIERS,
-    COHORT_HEADER_RE,
-    COUNCIL_ID_HEADER_RE,
-    COUNCIL_ROLE_HEADER_RE,
-    DEFAULT_TIER_BY_TYPE,
-    DEFAULT_UNBOUNDED_READ_BYTES,
-    DEFAULT_UNBOUNDED_READ_LINES,
-    DIR_LIST_TOOLS,
-    EVAL_CMD_HEADER_RE,
-    FORBIDDEN_DIRECT_READ_RE,
-    GROUNDED_SPEC_SECTION_PATTERNS,
-    HIGH_REASONING_READONLY_TYPES,
-    ISOLATED_WORKSPACES,
-    MAX_DIRECT_COMMANDS,
-    MAX_DIRECT_MUTATION_FILES,
-    MAX_DIRECT_READ_BYTES,
-    MAX_DIRECT_READ_FILES,
-    MAX_DIRECT_READ_LINES,
-    MAX_IMPLEMENTER_REUSE_TURNS,
-    MODE_HEADER_RE,
-    MUTATION_TOOLS,
-    MUTATION_VERBS_RE,
-    NUMBERED_RULE_RE,
-    PENDING_SPAWN_TTL_SECONDS,
-    PROJECT_ROOT,
-    READONLY_NON_VERIFICATION_TYPES,
-    READ_TOOLS,
-    REPLAN_IF_HEADER_RE,
-    REVIEW_LENS_HEADER_RE,
-    SCRATCH_ONLY_SUBAGENT_TYPES,
-    SEARCH_TOOLS,
-    SPEC_FILE_HEADER_RE,
-    STAGE_HEADER_RE,
-    STRICT_READONLY_SUBAGENT_TYPES,
-    _extract_call_id,
-    get_blind_judge_leak_patterns,
-    get_council_name_leak_re,
-    get_model_alias_map,
-    get_model_for_tier,
-    get_model_tier_map,
-    infer_subagent_tier,
-    resolve_model_tiers,
-    select_target_tier,
+    ALLOWED_BEST_OF_N_TIERS, ALLOWED_COUNCIL_PROPOSER_TIERS, ALLOWED_HIGH_REASONING_TIERS,
+    ALLOWED_STANDARD_SUBAGENT_TIERS, COHORT_HEADER_RE, COUNCIL_ID_HEADER_RE, COUNCIL_ROLE_HEADER_RE,
+    DEFAULT_TIER_BY_TYPE, DEFAULT_UNBOUNDED_READ_BYTES, DEFAULT_UNBOUNDED_READ_LINES, DIR_LIST_TOOLS,
+    EVAL_CMD_HEADER_RE, FORBIDDEN_DIRECT_READ_RE, GROUNDED_SPEC_SECTION_PATTERNS, HIGH_REASONING_READONLY_TYPES,
+    ISOLATED_WORKSPACES, MAX_DIRECT_COMMANDS, MAX_DIRECT_MUTATION_FILES, MAX_DIRECT_READ_BYTES,
+    MAX_DIRECT_READ_FILES, MAX_DIRECT_READ_LINES, MAX_IMPLEMENTER_REUSE_TURNS, MODE_HEADER_RE, MUTATION_TOOLS,
+    MUTATION_VERBS_RE, NUMBERED_RULE_RE, PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT, READONLY_NON_VERIFICATION_TYPES,
+    READ_TOOLS, REPLAN_IF_HEADER_RE, REVIEW_LENS_HEADER_RE, SCRATCH_ONLY_SUBAGENT_TYPES, SEARCH_TOOLS,
+    SPEC_FILE_HEADER_RE, STAGE_HEADER_RE, STRICT_READONLY_SUBAGENT_TYPES, _extract_call_id,
+    get_blind_judge_leak_patterns, get_council_name_leak_re, get_model_alias_map, get_model_for_tier,
+    get_model_tier_map, infer_subagent_tier, resolve_model_tiers, select_target_tier,
 )
 from guard.identity import (
-    _get_subagent_type,
-    _is_root_orchestrator,
-    _is_scout_subagent,
-    _is_scratch_only_subagent,
-    _is_strict_readonly_subagent,
-    _is_within_allowed_roots,
-    _read_sibling_snapshot,
-    _sync_subagents_from_transcript,
+    _get_subagent_type, _is_root_orchestrator, _is_scout_subagent, _is_scratch_only_subagent,
+    _is_strict_readonly_subagent, _is_within_allowed_roots, _read_sibling_snapshot, _sync_subagents_from_transcript,
 )
 from guard.path_guards import (
-    _extract_target_path,
-    _find_allowed_files_overlap,
-    _get_subagent_allowed_files,
-    _is_artifact_or_worktree_path,
-    _is_artifact_path,
-    _is_guard_plugin_cwd,
-    _is_guard_plugin_target,
-    _is_guard_state_target,
-    _is_target_in_allowed_files,
-    _parse_allowed_files_header,
+    _extract_target_path, _find_allowed_files_overlap, _get_subagent_allowed_files, _has_shell_path_expansion,
+    _is_artifact_or_worktree_path, _is_artifact_path, _is_guard_plugin_cwd, _is_guard_plugin_target,
+    _is_guard_state_target, _is_in_allowed_scratch_dir, _is_target_in_allowed_files, _parse_allowed_files_header,
     _resolve_cmd_target,
 )
 from guard.state_store import _current_invocation_key, _has_other_locked_path, _load_state, _save_state, state_transaction
@@ -1387,3 +1336,6 @@ def _handle_run_workflow(
         state["active_eval_cmd"] = eval_cmd
         _save_state(payload, state)
     return {"decision": "allow"}
+
+
+

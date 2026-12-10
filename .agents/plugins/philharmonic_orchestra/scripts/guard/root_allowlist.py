@@ -1,29 +1,22 @@
 """Closed-world Root & read-only/scratch subagent run_command allowlists."""
 from __future__ import annotations
 
+import json, os, re, stat
 from pathlib import Path
-import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from guard.ast_guard import _check_test_runner_args, _is_test_command
 from guard.constants import PROJECT_ROOT
 from guard.identity import _allowed_roots, _is_within_allowed_roots
 from guard.path_guards import (
-    _has_shell_path_expansion,
-    _is_allowed_research_scratch_write,
-    _is_guard_plugin_cwd,
-    _is_guard_plugin_target,
-    _is_guard_state_target,
-    _is_in_allowed_scratch_dir,
-    _is_readonly_canonical_guard_invocation,
-    _is_staging_or_tmp_path,
-    _is_tmp_path,
-    _resolve_cmd_target,
+    _has_shell_path_expansion, _is_allowed_research_scratch_write, _is_guard_plugin_cwd,
+    _is_guard_plugin_target, _is_guard_state_target, _is_in_allowed_scratch_dir,
+    _is_readonly_canonical_guard_invocation, _is_staging_or_tmp_path, _is_tmp_path, _resolve_cmd_target,
 )
 from guard.shell_targets import _LINTER_VERBS, _is_safe_linter_subcmd, _is_safe_readonly_git_tokens, _parse_git_tokens
 from guard.shell_tokens import (
     FlagSpec, ParsedCommand, ParsedSubcmd, SAFE_READONLY_SHELL_VERBS, _PY_VERB_RE,
-    _advance_effective_cwd, _is_canonical_cmd_path, _is_declared_eval_command, _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
+    _advance_effective_cwd, _has_nul_or_surrogate_input, _is_canonical_cmd_path, _is_declared_eval_command, _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
 )
 
 _ROOT_DEV_META_VERBS = frozenset({
@@ -253,3 +246,63 @@ def _is_readonly_subagent_allowlisted_command(
     return _is_root_allowlisted_command(
         cmd, sub_cmds, cwd, payload, state, allow_scratch_writes=allow_scratch_writes, require_doc_ext=allow_scratch_writes, allow_git_commit=False, parsed=parsed
     )
+
+
+_UNQUOTED_REDIR_OUT_RE = re.compile(r"(?:^|[^<])(?:[0-9]*>(?!&\d|\s*/dev/null(?=$|[\s;|&)]))|&>|>>|>\|)")
+_SCRATCH_PY_FORBIDDEN_TOKENS = (
+    "orchestrator_state", "state.lock", ".agents/.state", ".agents/hooks",
+    "hooks.json", "philharmonic_orchestra", "orchestrator_guard", "__import__", "importlib",
+)
+
+
+def _is_under_root(path_str: str, root: Optional[Path]) -> bool:
+    if root is None: return False
+    try:
+        rp = Path(os.path.expanduser(path_str)).resolve()
+        return rp == root or root in rp.parents
+    except (OSError, ValueError):
+        return False
+
+
+def _is_safe_scratch_python_script_invocation(
+    cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any], mentions_state: bool,
+    *, parsed: Optional[ParsedCommand] = None,
+) -> bool:
+    """Return True only for a clean python/python3 <script.py> invocation targeting allowed scratch/ paths."""
+    try:
+        if mentions_state or not cmd or not sub_cmds or len(sub_cmds) != 1: return False
+        p = parsed if parsed is not None else parse_shell_command(cmd)
+        if p.has_nul_surr or p.has_ansi_c or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_subshell or p.redir_targets or len(p.subcmds) != 1: return False
+        if ">" in p.unquoted or "<" in p.unquoted or _UNQUOTED_REDIR_OUT_RE.search(p.unquoted) or any(ch in p.unquoted for ch in ("$", "`", "{", "}", "*", "?")): return False
+        if _is_guard_plugin_cwd(cwd) or _is_under_root(cwd, (PROJECT_ROOT / ".agents" / ".state").resolve()): return False
+        sub = p.subcmds[0]
+        if sub.prec_delim or sub.next_delim or sub.has_in_redir or sub.redir_targets or any(is_r for _, is_r, _ in sub.raw_tokens): return False
+        if sub.unwrap_unv or sub.opaque or not sub.verb or not _PY_VERB_RE.fullmatch(sub.verb) or _has_shell_path_expansion(sub.raw_verb) or any(ch in sub.raw_verb for ch in ("$", "`", "{", "*", "?")): return False
+        arg_tokens = list(sub.args)
+        ok_py, mode, target, _ = _parse_python_cli(arg_tokens)
+        if not ok_py or mode != "script" or not target or target == "-": return False
+        art_raw = payload.get("artifactDirectoryPath")
+        res_art = Path(os.path.expanduser(str(art_raw))).resolve() if art_raw else None
+        brain_root = res_art.parent if (res_art is not None and res_art.parent.name == "brain") else None
+        for tok in arg_tokens:
+            if _has_nul_or_surrogate_input(tok) or _has_shell_path_expansion(tok) or any(ch in tok for ch in ("$", "`", "{", "*", "?")): return False
+            for cand in ([tok, tok.split("=", 1)[1]] if ("=" in tok and not tok.startswith("=")) else [tok]):
+                if not cand: continue
+                if _is_guard_plugin_target(cand, cwd) or _is_guard_state_target(cand, payload=payload, cwd=cwd): return False
+                resolved_cand = _resolve_cmd_target(cand, cwd)
+                cand_norm, res_norm = cand.replace("\\", "/"), resolved_cand.replace("\\", "/")
+                under_brain = (
+                    "/brain/" in cand_norm or cand_norm.endswith("/brain") or "/brain/" in res_norm or res_norm.endswith("/brain")
+                    or (res_art is not None and (_is_under_root(resolved_cand, res_art) or str(res_art).replace("\\", "/") in cand_norm))
+                    or (brain_root is not None and (_is_under_root(resolved_cand, brain_root) or str(brain_root).replace("\\", "/") in cand_norm))
+                    or (isinstance(art_raw, str) and bool(art_raw) and art_raw.replace("\\", "/") in cand_norm)
+                )
+                if under_brain and not _is_in_allowed_scratch_dir(resolved_cand, payload, state): return False
+        resolved_script = _resolve_cmd_target(target, cwd)
+        if _is_in_allowed_scratch_dir(resolved_script, payload, state):
+            script_path = Path(resolved_script)
+            st = script_path.stat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 262144 or any(bad in script_path.read_text(encoding="utf-8").lower() for bad in _SCRATCH_PY_FORBIDDEN_TOKENS): return False
+        return True
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError):
+        return False

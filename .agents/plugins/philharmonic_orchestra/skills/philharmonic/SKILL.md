@@ -151,7 +151,8 @@ Write all `invoke_subagent` prompts and `send_message` instructions using the st
 - Require `REPORT FORMAT` below. Subagents may return `STATUS: COMPLETED | CHECKPOINT | NEEDS_REPLAN | BLOCKED | FAILED`. When `STATUS` is `NEEDS_REPLAN`, provide at least 3 inline words explaining the trigger. On `BLOCKED` or `FAILED`, `implementer` must write raw output to `<artifactDirectoryPath>/scratch/<task_id>.log` and state an inline error cause (`>= 3` words) plus a `file://.../*.log` URI in `NOTES`; read-only and scratch-only subagents (`scout`, `research`, `council`, `verifier`, `reviewer`, `judge`) only need an inline error summary (`>= 3` words) without requiring a `file://.../*.log` URI.
 - **Verifier / Reviewer / Judge Verdict & Best-of-N Score Conventions**: `verifier`, `reviewer`, and `judge` are strict read-only workers (workspace mutations and mutating shell commands are blocked, synchronous completion never clears dirty `test_receipt`, and the full 4-header report is always required — no 2-header shorthand; `council` proposers also require the 4-header report). Put `VERDICT: PASS` or `VERDICT: FAIL` (`verifier`), `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES` (`reviewer`), or `VERDICT: <winner/ranking>` (`judge`) inside `NOTES:` along with concrete evidence. For `MODE: BEST_OF_N` candidates, include `SCORE: <metric>` under `NOTES:` so the orchestrator can compare candidates objectively.
 - **Compact Scout Shorthand**: For read-only `scout` tasks ($\le 3$ rules), a compact 2-header report (`STATUS: COMPLETED | BLOCKED | FAILED` and `NOTES: <findings>`) is supported.
-- If you are a subagent, `REPORT FORMAT` overrides workspace formatting rules. Return only the required headers (plus up to 10 compact bullet lines under `NOTES`) and omit any post-action retrospective. Subagent reports must be `<= 1600` characters total with inline summary text on the `NOTES:` header line (plus up to 10 `- ` bullets).
+- If you are a subagent, `REPORT FORMAT` overrides workspace formatting rules. Return only the required headers (plus up to 10 compact bullet lines under `NOTES`) and omit any post-action retrospective. Subagent reports must be `<= 2400` characters total with inline summary text on the `NOTES:` header line (plus up to 10 `- ` bullets).
+- **Direct Final-Response Delivery**: Subagents must deliver their final `STATUS:` report directly in their final assistant response and must NOT split payload data into `send_message` followed by a final text response (calling `send_message` suppresses final-text delivery in Antigravity).
 
 ```markdown
 TASK: <single-sentence objective>
@@ -174,7 +175,7 @@ RULES:
 5. On failure, write raw output to `<artifactDirectoryPath>/scratch/<task_id>.log`.
 
 REPORT FORMAT:
-Return only these four headers (plus up to 10 `- ` bullet lines under NOTES if needed; <= 1600 chars total):
+Return only these four headers (plus up to 10 `- ` bullet lines under NOTES if needed; <= 2400 chars total):
 STATUS: COMPLETED | CHECKPOINT | NEEDS_REPLAN | BLOCKED | FAILED
 FILES_CHANGED: <comma-separated paths or NONE>
 VERIFICATION: <one sentence stating the command run and exit result>

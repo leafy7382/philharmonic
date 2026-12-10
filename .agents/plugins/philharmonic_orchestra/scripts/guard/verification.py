@@ -9,15 +9,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from guard.constants import (
     ASSERTION_RE, DOC_EXTENSIONS, ISOLATED_WORKSPACES, MAX_CONSECUTIVE_FAILURES,
-    MAX_REPORT_BULLET_LINES, MAX_SUBAGENT_REPORT_CHARS, PROJECT_ROOT,
-    READONLY_NON_VERIFICATION_TYPES, REPORT_BULLET_RE, REPORT_LINE_PATTERNS,
-    REPORT_LOG_URI_RE, SCOUT_COMPACT_LINE_PATTERNS, SUBAGENT_SPAWN_RE,
-    TAMPER_SKIP_RE, TEST_DEF_RE, TEST_FILE_RE, TRIVIAL_ASSERT_RE, UUID_RE,
+    MAX_CONSECUTIVE_STOP_BLOCKS, MAX_REPORT_BULLET_LINES, MAX_STATE_LIST_ENTRIES,
+    MAX_SUBAGENT_REPORT_CHARS, PROJECT_ROOT, READONLY_NON_VERIFICATION_TYPES,
+    REPORT_BULLET_RE, REPORT_LINE_PATTERNS, REPORT_LOG_URI_RE,
+    SCOUT_COMPACT_LINE_PATTERNS, SUBAGENT_SPAWN_RE, TAMPER_SKIP_RE, TEST_DEF_RE,
+    TEST_FILE_RE, TRIVIAL_ASSERT_RE, UUID_RE,
     _count_early_test_returns, _extract_call_id, _is_sandbox_boundary_error, _strip_comments,
 )
 from guard.identity import (
-    _apply_cohort_outcome, _ensure_session_active, _get_subagent_type,
-    _is_known_subagent, _is_root_orchestrator, _is_scout_subagent,
+    _apply_cohort_outcome, _ensure_session_active, _first_active_pending_idx,
+    _get_subagent_type, _is_known_subagent, _is_root_orchestrator, _is_scout_subagent,
     _mark_subagent_status_in_parent_brain, _normalize_subagent_meta,
     _preclaim_subagent_meta, _read_sibling_snapshot,
     _record_cohort_outcome_in_parent_brain, _sync_subagents_from_transcript,
@@ -707,8 +708,24 @@ def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
                     from guard.ast_guard import _is_test_command
                     from guard.shell_tokens import _is_declared_eval_command
                     is_verification_cmd = _is_test_command(cmd, cur_dir=cmd_cwd, payload=payload, parsed=cmd_parsed) or _is_declared_eval_command(cmd, state, payload, parsed=cmd_parsed)
-            output_text = str(payload.get("output") or payload.get("result") or tool_call.get("result") or tool_call.get("output") or "")
+            raw_out = payload.get("toolOutput") or payload.get("output") or payload.get("result") or tool_call.get("result") or tool_call.get("output") or ""
+            output_text = json.dumps(raw_out) if isinstance(raw_out, (dict, list)) else str(raw_out)
             error_text = _extract_tool_error(payload, tool_call, tool_name, output_text)
+            if tool_name == "invoke_subagent" and not payload.get("error") and not error_text:
+                subagents = state.setdefault("subagents", {})
+                pending = state.get("pending_spawns") if isinstance(state.get("pending_spawns"), list) else []
+                parent_cid = str(payload.get("conversationId") or "").strip().lower()
+                for raw_cid in re.findall(r'"conversationId"\s*:\s*"([0-9a-f-]{36})"', output_text, re.I):
+                    cid_l = raw_cid.lower()
+                    if cid_l == parent_cid or cid_l in subagents:
+                        continue
+                    idx = next((i for i, p in enumerate(pending) if isinstance(p, dict) and p.get("status", "active") == "active" and call_id and p.get("call_id") == call_id), None)
+                    if idx is None:
+                        idx = _first_active_pending_idx(pending)
+                    if idx is not None:
+                        meta = _normalize_subagent_meta(pending.pop(idx))
+                        meta.setdefault("status", "active")
+                        subagents[cid_l] = meta
             caller_mode = _current_subagent_meta(payload, state).get("mode")
             swarm_action = str(args.get("action") or "").strip().lower() if tool_name == "swarm" else ""
 
@@ -949,12 +966,27 @@ def _finalize_subagent_stop_sync(
         )
 
 
-def _record_stop_reminder(state: Dict[str, Any], payload: Dict[str, Any], prefix: str = "") -> bool:
+def _record_stop_reminder(state: Dict[str, Any], payload: Dict[str, Any], prefix: str = "", *, cap_key: Optional[str] = None) -> bool:
     cid, exec_num = payload.get("conversationId", ""), payload.get("executionNum", 0)
     exec_key = f"{prefix}:{cid}:{exec_num}" if prefix else f"{cid}:{exec_num}"
     reminded = state.setdefault("stop_reminded_executions", [])
     if exec_key in reminded:
         return False
+    if cap_key is not None:
+        streaks = state.get("stop_block_streaks")
+        if not isinstance(streaks, dict):
+            streaks = {}
+            state["stop_block_streaks"] = streaks
+        try:
+            cur_streak = int(streaks.get(cap_key, 0) or 0)
+        except (TypeError, ValueError):
+            cur_streak = 0
+        if cur_streak >= MAX_CONSECUTIVE_STOP_BLOCKS:
+            return False
+        streaks.pop(cap_key, None)
+        streaks[cap_key] = cur_streak + 1
+        while len(streaks) > MAX_STATE_LIST_ENTRIES:
+            streaks.pop(next(iter(streaks)))
     reminded.append(exec_key)
     _save_state(payload, state)
     return True
@@ -1001,11 +1033,12 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
                     return {"decision": "continue", "reason": f"[ORCHESTRATOR GUARD] Uncleaned branched subagent worktrees remain ({', '.join(active_branches or active_pending)}). Verify/merge branch changes and call manage_subagents(Action='kill') before finishing."}
                 return {"decision": "continue", "reason": f"[ORCHESTRATOR GUARD] Uncleaned isolated swarm worktrees remain ({', '.join(active_swarm)}). Merge/discard changes and call swarm(action='kill') before finishing."}
 
+            stop_cid = str(payload.get("conversationId") or "").strip().lower()
             if not _is_root_orchestrator(payload, state):
                 sent_key = f"sent:{payload.get('conversationId', '')}:{payload.get('executionNum', 0)}"
                 if sent_key not in state.setdefault("stop_reminded_executions", []) and (last_msg := _extract_last_model_response(payload)) is not None:
                     report_err = validate_subagent_report(last_msg, is_scout=_is_scout_subagent(payload, state), is_readonly_or_scratch=(_get_subagent_type(payload, state) in READONLY_NON_VERIFICATION_TYPES))
-                    if report_err and _record_stop_reminder(state, payload, "report"):
+                    if report_err and _record_stop_reminder(state, payload, "report", cap_key=f"report:{stop_cid}:{_current_invocation_key(payload, state)}"):
                         return {
                             "decision": "continue",
                             "reason": (
@@ -1037,7 +1070,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
                     receipt["audited_epoch"] = cur_epoch
                     _save_state(payload, state)
                     state_saved = True
-                if receipt.get("dirty") and not receipt.get("verified") and _record_stop_reminder(state, payload, "receipt"):
+                if receipt.get("dirty") and not receipt.get("verified") and _record_stop_reminder(state, payload, "receipt", cap_key=f"receipt:{stop_cid}:{cur_epoch}"):
                     last_file = Path(receipt.get("last_mutated_file") or "workspace").name
                     return {"decision": "continue", "reason": f"[ORCHESTRATOR GUARD] Empirical test receipt missing: code file '{last_file}' was modified without a subsequent passing test run recorded in PostToolUse. Run the test suite to verify changes before finishing."}
 

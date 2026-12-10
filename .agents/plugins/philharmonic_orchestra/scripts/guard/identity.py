@@ -1,35 +1,20 @@
 """Subagent identity tracking, transcript pairing, role resolution, and context reminder injection."""
 from __future__ import annotations
 
-import json
-import os
+import json, os, posixpath, re, time
 from pathlib import Path
-import posixpath
-import re
-import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from guard.constants import (
-    ALLOWED_SYSTEM_PATH_PREFIXES,
-    ISOLATED_WORKSPACES,
-    MAX_CONSECUTIVE_FAILURES,
-    PENDING_SPAWN_TTL_SECONDS,
-    PROJECT_ROOT,
-    SCRATCH_ONLY_SUBAGENT_TYPES,
-    SLASH_COMMAND_RE,
-    STRICT_READONLY_SUBAGENT_TYPES,
-    SUBAGENT_SPAWN_RE,
-    UUID_RE,
-    infer_subagent_tier,
+    ALLOWED_SYSTEM_PATH_PREFIXES, ISOLATED_WORKSPACES, MAX_CONSECUTIVE_FAILURES,
+    PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT, SCRATCH_ONLY_SUBAGENT_TYPES, SLASH_COMMAND_RE,
+    STRICT_READONLY_SUBAGENT_TYPES, SUBAGENT_SPAWN_RE, UUID_RE, infer_subagent_tier,
 )
-from guard.state_store import (
-    _current_invocation_key,
-    _has_other_locked_path,
-    _load_state,
-    _save_state,
-    _state_file_path,
-    state_transaction,
-)
+from guard.state_store import _current_invocation_key, _has_other_locked_path, _load_state, _save_state, _state_file_path, state_transaction
+
+_SUBAGENT_CONTRACT_TASK_RE = re.compile(r"(?:^\s*|\bcontent=)TASK:\s*\S", re.M)
+_SUBAGENT_CONTRACT_HDR_RE = re.compile(r"(?:^\s*|\bcontent=)(?:ALLOWED_FILES|REPORT FORMAT|RULES|REVIEW_LENS|SPEC_FILE):", re.M)
+_SUBAGENT_SENDER_RE = re.compile(r"\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.I)
 
 
 def _resolved_workspace_paths(raw_wps: Any) -> List[Path]:
@@ -227,7 +212,7 @@ def _read_sibling_snapshot(sibling_state_path: Path) -> Optional[Dict[str, Any]]
 
 def _is_non_subagent_user_session(payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
     """Return True when payload/state clearly identifies an independent root user session."""
-    if payload.get("isSubagent") is True:
+    if payload.get("isSubagent") is True or _transcript_starts_with_subagent_contract(payload):
         return False
     if payload.get("isSubagent") is False or (state.get("session_evaluated") is True and state.get("active") is False):
         return True
@@ -243,7 +228,8 @@ def _is_non_subagent_user_session(payload: Dict[str, Any], state: Dict[str, Any]
         and not any(isinstance(wp, str) and "/worktrees/" in wp.replace("\\", "/") for wp in wps_iter)
     ):
         return True
-    return "lastUserInput" in payload and payload.get("lastUserInput") is not None and not _is_slash_command_triggered(payload)
+    raw_lui = payload.get("lastUserInput")
+    return isinstance(raw_lui, str) and bool(raw_lui.strip()) and "<SYSTEM_MESSAGE>" not in raw_lui and not _SUBAGENT_CONTRACT_TASK_RE.search(raw_lui) and not _is_slash_command_triggered(payload)
 
 
 def _with_parent_meta(meta: Dict[str, Any], sib_data: Dict[str, Any], sib_path: Path) -> Dict[str, Any]:
@@ -258,8 +244,13 @@ def _claim_sibling_subagent(payload: Dict[str, Any], cid: str, can_claim_pending
     resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
     if brain_dir is None or resolved_art is None:
         return None
+    _, sender_cid = _extract_subagent_transcript_info(payload)
+    exact_sib = (brain_dir / sender_cid / "orchestrator_state.json") if sender_cid else None
     try:
-        for sib_path in brain_dir.glob("*/orchestrator_state.json"):
+        sib_paths = ([exact_sib] if exact_sib is not None and exact_sib.is_file() else []) + [
+            p for p in brain_dir.glob("*/orchestrator_state.json") if p.parent.name.lower() != (sender_cid or "")
+        ]
+        for sib_path in sib_paths:
             if sib_path.parent == resolved_art:
                 continue
             sib_data = _read_sibling_snapshot(sib_path)
@@ -268,8 +259,9 @@ def _claim_sibling_subagent(payload: Dict[str, Any], cid: str, can_claim_pending
             sib_subs = sib_data.get("subagents")
             if cid and isinstance(sib_subs, dict) and isinstance(sib_subs.get(cid), dict):
                 return _with_parent_meta(sib_subs[cid], sib_data, sib_path)
+            is_exact_sender = bool(sender_cid and sib_path.parent.name.lower() == sender_cid)
             if (
-                not can_claim_pending
+                not (can_claim_pending or is_exact_sender)
                 or _first_active_pending_idx(sib_data.get("pending_spawns")) is None
                 or cid == sib_data.get("root_conversation_id")
                 or _has_other_locked_path(sib_path)
@@ -326,7 +318,7 @@ def _preclaim_subagent_meta(payload: Dict[str, Any]) -> None:
     """Resolve and persist sibling subagent metadata before acquiring state_transaction(payload)."""
     raw_tc = payload.get("toolCall")
     raw_name = raw_tc.get("name") if isinstance(raw_tc, dict) else None
-    if _is_slash_command_triggered(payload) or (raw_name if isinstance(raw_name, str) else "") in {"exit_plan_mode", "enter_plan_mode"}:
+    if _is_explicit_user_slash_command(payload) or (raw_name if isinstance(raw_name, str) else "") in {"exit_plan_mode", "enter_plan_mode"}:
         return
     pre_state = _load_state(payload)
     cid = str(payload.get("conversationId") or "").strip().lower()
@@ -406,6 +398,53 @@ def _sync_subagents_from_transcript(payload: Dict[str, Any], state: Dict[str, An
     return changed
 
 
+def _is_explicit_user_slash_command(payload: Dict[str, Any]) -> bool:
+    """Return True iff lastUserInput explicitly invokes /philharmonic and caller is not a subagent."""
+    if payload.get("isSubagent") is True:
+        return False
+    user_input = payload.get("lastUserInput")
+    return isinstance(user_input, str) and bool(SLASH_COMMAND_RE.search(user_input))
+
+
+def _extract_subagent_transcript_info(payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    """Return (is_subagent_contract, sender_cid) from the first SYSTEM_MESSAGE/USER_INPUT record."""
+    candidates: List[Path] = []
+    if isinstance(tp := payload.get("transcriptPath"), str) and tp.strip():
+        candidates.append(Path(tp))
+    if isinstance(art := payload.get("artifactDirectoryPath"), str) and art.strip():
+        candidates.append(Path(art) / ".system_generated" / "logs" / "transcript.jsonl")
+    if not candidates:
+        return False, None
+    raw_bytes: Optional[bytes] = None
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                with cand.open("rb") as fh:
+                    raw_bytes = fh.read(16384)
+                break
+        except (OSError, ValueError):
+            continue
+    if not raw_bytes:
+        return False, None
+    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+        if not (stripped := line.strip()):
+            continue
+        try:
+            rec = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict) and rec.get("type") in {"SYSTEM_MESSAGE", "USER_INPUT"} and isinstance(content := rec.get("content"), str):
+            is_contract = bool(_SUBAGENT_CONTRACT_TASK_RE.search(content) and _SUBAGENT_CONTRACT_HDR_RE.search(content) and not SLASH_COMMAND_RE.search(content))
+            m = _SUBAGENT_SENDER_RE.search(content)
+            return is_contract, (m.group(1).lower() if m else None)
+    return False, None
+
+
+def _transcript_starts_with_subagent_contract(payload: Dict[str, Any]) -> bool:
+    """Return True iff the transcript's initial SYSTEM_MESSAGE/USER_INPUT matches a subagent contract."""
+    return _extract_subagent_transcript_info(payload)[0]
+
+
 def _is_slash_command_triggered(payload: Dict[str, Any]) -> bool:
     """Return True if the user prompt or tool call activates the /philharmonic workflow."""
     if payload.get("isSubagent") is True:
@@ -425,15 +464,21 @@ def _is_slash_command_triggered(payload: Dict[str, Any]) -> bool:
         tool_name = str(raw_tc.get("name") or "").lower()
         args = raw_tc.get("args") if isinstance(raw_tc.get("args"), dict) else {}
         if tool_name in {"read_file", "view_file"}:
-            return any(
+            if any(
                 isinstance(args.get(k), str) and str(args.get(k)).replace("\\", "/").endswith("skills/philharmonic/SKILL.md")
                 for k in ("Path", "FilePath", "file_path", "path", "AbsolutePath")
-            )
+            ):
+                return not _transcript_starts_with_subagent_contract(payload)
+            return False
         if tool_name == "lookup_skill":
-            return str(args.get("skill_name") or args.get("SkillName") or "").strip().lower() == "philharmonic"
+            if str(args.get("skill_name") or args.get("SkillName") or "").strip().lower() == "philharmonic":
+                return not _transcript_starts_with_subagent_contract(payload)
+            return False
         if tool_name == "lookup_skills":
             names = args.get("skill_names") or args.get("SkillNames") or []
-            return isinstance(names, list) and any(str(s).strip().lower() == "philharmonic" for s in names)
+            if isinstance(names, list) and any(str(s).strip().lower() == "philharmonic" for s in names):
+                return not _transcript_starts_with_subagent_contract(payload)
+            return False
     return False
 
 
@@ -453,7 +498,7 @@ def _bind_root_session_if_unset(payload: Dict[str, Any], state: Dict[str, Any]) 
 
 def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state_path: Optional[Path] = None) -> bool:
     """Activate, pass through, or mark inactive based on slash command, subagent, or root session state."""
-    if _is_slash_command_triggered(payload):
+    if _is_explicit_user_slash_command(payload):
         state["active"] = state["session_evaluated"] = True
         _bind_root_session_if_unset(payload, state)
         if state_path is not None:
@@ -461,13 +506,7 @@ def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state
         return True
     if state.get("active") is True:
         return True
-    if _is_non_subagent_user_session(payload, state):
-        if not state.get("session_evaluated"):
-            state["session_evaluated"], state["active"] = True, False
-            if state_path is not None:
-                _save_state(state_path, state)
-        return False
-    if _is_known_subagent(payload, state):
+    if _is_known_subagent(payload, state) or _transcript_starts_with_subagent_contract(payload):
         state["active"] = state["session_evaluated"] = True
         cid = str(payload.get("conversationId") or "").strip().lower()
         subagents = state.get("subagents")
@@ -476,6 +515,18 @@ def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state
         if state_path is not None:
             _save_state(state_path, state)
         return True
+    if _is_slash_command_triggered(payload):
+        state["active"] = state["session_evaluated"] = True
+        _bind_root_session_if_unset(payload, state)
+        if state_path is not None:
+            _save_state(state_path, state)
+        return True
+    if _is_non_subagent_user_session(payload, state):
+        if not state.get("session_evaluated"):
+            state["session_evaluated"], state["active"] = True, False
+            if state_path is not None:
+                _save_state(state_path, state)
+        return False
     return bool(state.get("active", False)) if state.get("session_evaluated") is True else True
 
 
