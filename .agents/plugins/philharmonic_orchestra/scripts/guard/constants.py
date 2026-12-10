@@ -10,18 +10,7 @@ from guard.model_tiers import (
     ALLOWED_COUNCIL_PROPOSER_TIERS,
     ALLOWED_HIGH_REASONING_TIERS,
     ALLOWED_STANDARD_SUBAGENT_TIERS,
-    BLIND_JUDGE_LEAK_PATTERNS,
-    CLAUDE_MODEL_CODENAMES,
-    COUNCIL_NAME_LEAK_RE,
-    DEFAULT_MODEL_ALIASES,
     DEFAULT_TIER_BY_TYPE,
-    DEFAULT_TIER_TO_MODEL,
-    GOOGLE_MODEL_CODENAMES,
-    MODELS_CONFIG_PATH,
-    MODEL_TIERS,
-    MODEL_TIERS_SET,
-    PROVIDER_BRAND_TOKENS,
-    TIER_ENV_VARS,
     get_blind_judge_leak_patterns,
     get_council_name_leak_re,
     get_model_alias_map,
@@ -30,24 +19,17 @@ from guard.model_tiers import (
     infer_subagent_tier,
     resolve_model_tiers,
     select_target_tier,
-    validate_model_config,
 )
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 
-ALLOWED_SUBAGENT_MODELS = {DEFAULT_TIER_TO_MODEL["standard"], DEFAULT_TIER_TO_MODEL["lite"]}
 STRICT_READONLY_SUBAGENT_TYPES = {"scout", "verifier", "reviewer", "judge"}
 HIGH_REASONING_READONLY_TYPES = {"verifier", "reviewer", "judge"}
 SCRATCH_ONLY_SUBAGENT_TYPES = {"research", "researcher", "council"}
 READONLY_NON_VERIFICATION_TYPES = {
     "scout", "research", "researcher", "council", "verifier", "reviewer", "judge",
 }
-ALLOWED_VERIFIER_REVIEWER_MODELS = {DEFAULT_TIER_TO_MODEL[t] for t in ALLOWED_HIGH_REASONING_TIERS}
-ALLOWED_COUNCIL_PROPOSER_MODELS = {DEFAULT_TIER_TO_MODEL[t] for t in ALLOWED_COUNCIL_PROPOSER_TIERS}
 ISOLATED_WORKSPACES = {"branch", "share"}
-DEFAULT_MODEL_BY_TYPE = {
-    sub_type: DEFAULT_TIER_TO_MODEL[tier] for sub_type, tier in DEFAULT_TIER_BY_TYPE.items()
-}
 
 MUTATION_VERBS_RE = re.compile(
     r"\b(edit|modify|write|create|delete|remove|replace|patch|implement|refactor)\b",

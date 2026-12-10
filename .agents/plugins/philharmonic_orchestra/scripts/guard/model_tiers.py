@@ -279,7 +279,3 @@ def get_council_name_leak_re(config_path: Optional[Path] = None) -> re.Pattern[s
 
 def get_blind_judge_leak_patterns(config_path: Optional[Path] = None) -> Tuple[re.Pattern[str], ...]:
     return _compile_blind_judge_leak_patterns(_load_model_settings(config_path=config_path)[2])
-
-
-COUNCIL_NAME_LEAK_RE = _compile_council_name_leak_re()
-BLIND_JUDGE_LEAK_PATTERNS = _compile_blind_judge_leak_patterns()

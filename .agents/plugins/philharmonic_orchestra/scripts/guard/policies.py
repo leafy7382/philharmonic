@@ -392,23 +392,3 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
     for action in deferred_actions:
         action()
     return result
-
-
-_COMPAT_MODULES = (
-    ("guard.shell_tokens", frozenset({"_cmd_enters_guard_plugin_cwd", "_extract_shell_redir_targets", "_has_nul_or_surrogate_input", "_has_unquoted_cmd_subst", "_is_declared_eval_command", "_is_safe_git_inspection_command", "_is_trivial_eval_command", "_preprocess_shell_heredocs_and_comments", "_split_shell_commands", "_split_shell_tokens_raw_with_meta", "_strip_redir_tokens_with_meta", "_strip_shell_quoted_literals", "_unwrap_shell_command_tokens_with_raw"})),
-    ("guard.subagent_policy", frozenset({"_UNQUOTED_REDIR_OUT_RE", "_check_and_record_direct_budget", "_compute_prompt_hash", "_expand_swarm_worker_names", "_handle_define_subagent", "_handle_invoke_subagent", "_handle_manage_subagents", "_handle_run_workflow", "_handle_send_message", "_handle_swarm", "_is_safe_scratch_python_script_invocation", "_is_under_root", "_parse_cohort_header", "_parse_mode_header", "_parse_eval_cmd_header", "_parse_allowed_files_header"})),
-    ("guard.path_guards", frozenset({"_extract_any_path_arg", "_extract_target_path", "_get_subagent_allowed_files", "_has_shell_path_expansion", "_is_allowed_research_scratch_write", "_is_artifact_path", "_is_guard_plugin_cwd", "_is_guard_plugin_target", "_is_guard_state_target", "_is_in_allowed_scratch_dir", "_is_staging_or_tmp_path", "_is_target_in_allowed_files", "_is_tmp_path", "_resolve_cmd_target"})),
-    ("guard.root_allowlist", frozenset({"_CANONICAL_GIT_BINS", "_has_unsafe_ansi_c_literal", "_is_readonly_subagent_allowlisted_command", "_is_root_allowlisted_command", "_is_safe_git_stage_or_commit", "_is_safe_scratch_shell_subcmd"})),
-    ("guard.shell_targets", frozenset({"_extract_shell_write_targets", "_is_mutating_or_wrapper_shell_subcmd", "_is_safe_readonly_git_tokens", "_validate_shell_allowlist"})),
-)
-
-
-def __getattr__(name: str) -> Any:
-    """Lazily resolve legacy compatibility attributes previously imported at module top level."""
-    for mod_name, names in _COMPAT_MODULES:
-        if name in names:
-            import importlib
-            val = getattr(importlib.import_module(mod_name), name)
-            globals()[name] = val
-            return val
-    raise AttributeError(f"module 'guard.policies' has no attribute {name!r}")

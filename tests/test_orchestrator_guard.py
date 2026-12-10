@@ -3461,7 +3461,7 @@ class TestOrchestratorGuard(unittest.TestCase):
     def test_workflow_closed_world_allowlist_and_eval_receipts(self) -> None:
         import guard.ast_guard as guard_ast
         import guard.constants as guard_constants
-        import guard.policies as guard_policies
+        import guard.shell_tokens as guard_shell_tokens
 
         orchestrator_guard._cli_activate(self.base_payload)
 
@@ -3481,7 +3481,7 @@ class TestOrchestratorGuard(unittest.TestCase):
             self.assertEqual(res_ok["decision"], "allow", f"run_workflow should allow {ok_wf!r}: {res_ok}")
 
         for triv in ("sh -c 'true'", "bash -c -- 'true'", "python3 -c 'pass'", "python3 -B -c 'pass'", "python3 -c 'import sys; sys.exit(0)'", "pytest || true", "pytest; true", "pytest | cat"):
-            self.assertTrue(guard_policies._is_trivial_eval_command(triv), f"Should be trivial: {triv!r}")
+            self.assertTrue(guard_shell_tokens._is_trivial_eval_command(triv), f"Should be trivial: {triv!r}")
 
         for bad_test in ("pytest || true", "pytest; true", "pytest | cat", "pytest &", "tox -- rm -rf src", "go test -coverprofile=/tmp/c ./..."):
             self.assertFalse(guard_ast._is_test_command(bad_test), f"_is_test_command must reject {bad_test!r}")
@@ -3491,12 +3491,12 @@ class TestOrchestratorGuard(unittest.TestCase):
         eval_st = orchestrator_guard._default_state()
         for triv_decl in ("jest -v", "vitest list", "go test -list .", "cargo test --list", "pytest -c x.ini"):
             eval_st["active_eval_cmd"] = triv_decl
-            self.assertFalse(guard_policies._is_declared_eval_command(triv_decl, eval_st, self.base_payload))
+            self.assertFalse(guard_shell_tokens._is_declared_eval_command(triv_decl, eval_st, self.base_payload))
 
         eval_st["active_eval_cmd"] = "python3 bench.py"
         for bad_decl in ("python3 bench.py; true", "python3 bench.py | cat", "cd /tmp/fake && python3 bench.py"):
-            self.assertFalse(guard_policies._is_declared_eval_command(bad_decl, eval_st, self.base_payload))
-        self.assertTrue(guard_policies._is_declared_eval_command("cd sub && python3 bench.py", eval_st, self.base_payload))
+            self.assertFalse(guard_shell_tokens._is_declared_eval_command(bad_decl, eval_st, self.base_payload))
+        self.assertTrue(guard_shell_tokens._is_declared_eval_command("cd sub && python3 bench.py", eval_st, self.base_payload))
 
     def test_module_architecture_and_export_parity(self) -> None:
         import ast

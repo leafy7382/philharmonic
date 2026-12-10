@@ -24,10 +24,9 @@ from guard.identity import (
     _read_sibling_snapshot, _sync_subagents_from_transcript,
 )
 from guard.path_guards import (
-    _extract_target_path, _find_allowed_files_overlap, _get_subagent_allowed_files, _has_shell_path_expansion,
+    _extract_target_path, _find_allowed_files_overlap, _get_subagent_allowed_files,
     _is_artifact_or_worktree_path, _is_artifact_path, _is_guard_plugin_cwd, _is_guard_plugin_target,
-    _is_guard_state_target, _is_in_allowed_scratch_dir, _is_target_in_allowed_files, _parse_allowed_files_header,
-    _resolve_cmd_target,
+    _is_guard_state_target, _is_target_in_allowed_files, _parse_allowed_files_header, _resolve_cmd_target,
 )
 from guard.state_store import _current_invocation_key, _has_other_locked_path, _load_state, _save_state, state_transaction
 

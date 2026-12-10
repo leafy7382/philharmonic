@@ -77,12 +77,6 @@ def _fold_shell_line_continuations(text: str) -> str:
     )
 
 
-def _iter_unquoted_shell_indices(text: str) -> Iterator[int]:
-    for kind, s, e, _ in _iter_shell_spans(text):
-        if kind == "raw":
-            yield from range(s, e)
-
-
 _ANSI_NUL_SURR_RE = re.compile(
     r"(?<!\\)(?:\\\\)*\\(?:000|0{1,3}(?![0-7])|x00|x0(?![0-9a-fA-F])|u0000|u0{1,3}(?![0-9a-fA-F])|U00000000|U0{1,7}(?![0-9a-fA-F])|u[dD][89a-fA-F][0-9a-fA-F]{2}|U0{0,4}[dD][89a-fA-F][0-9a-fA-F]{2}|c[@ ])"
 )
@@ -155,23 +149,8 @@ def _preprocess_shell_heredocs_and_comments(cmd: str) -> Tuple[str, bool, bool]:
     return "".join(out), has_h_subst, has_unclosed or in_dq or bool(pending)
 
 
-def _split_shell_commands_with_delims(cmd: str) -> List[Tuple[Optional[str], str]]:
-    """Split a shell command string on unquoted &&, ||, ;, |, |&, &, and newline delimiters, tracking preceding delimiter."""
-    if not cmd: return []
-    parsed, parts = parse_shell_command(cmd), []
-    for idx, s in enumerate(parsed.subcmds):
-        parts.append((s.prec_delim, s.raw))
-        if s.next_delim == "&" and (idx + 1 == len(parsed.subcmds) or parsed.subcmds[idx + 1].prec_delim != "&"): parts.append(("&", ""))
-    if not parsed.subcmds and parsed.has_masking: parts.append(("&", ""))
-    return parts
-
-
 def _split_shell_commands(cmd: str) -> List[str]:
     return [s.raw for s in parse_shell_command(cmd).subcmds] if cmd else []
-
-
-def _has_shell_masking_or_chaining(cmd: str) -> bool:
-    return bool(cmd) and parse_shell_command(cmd).has_masking
 
 
 def _split_shell_tokens_raw_with_meta(text: str, *, _preprocessed: bool = False) -> List[Tuple[str, bool, bool]]:
@@ -217,16 +196,8 @@ def _split_shell_tokens_raw_with_meta(text: str, *, _preprocessed: bool = False)
     return tokens
 
 
-def _split_shell_tokens_raw(text: str) -> List[Tuple[str, bool]]:
-    return [(tok, is_redir) for tok, is_redir, _ in _split_shell_tokens_raw_with_meta(text)]
-
-
 def _split_shell_tokens(text: str) -> List[str]:
     return [tok for tok, _, _ in _split_shell_tokens_raw_with_meta(text)]
-
-
-def _tokenize_shell_tail(text: str) -> List[str]:
-    return _split_shell_tokens(text)
 
 
 def _extract_redir_targets_from_raw(raw: List[Tuple[str, bool, bool]]) -> Tuple[str, ...]:
@@ -457,11 +428,6 @@ def _unwrap_shell_command_tokens_with_raw(
     return Path(rem[0]).name.lower(), rem[0], rem[1:], unv
 
 
-def _unwrap_shell_command_tokens(tokens: List[str], unquoted_flags: Optional[List[bool]] = None) -> Tuple[str, List[str], bool]:
-    verb, _, arg_tokens, unv = _unwrap_shell_command_tokens_with_raw(tokens, unquoted_flags)
-    return verb, arg_tokens, unv
-
-
 def _parse_python_cli(arg_tokens: List[str]) -> Tuple[bool, str, str, List[str]]:
     """Parse Python interpreter CLI flags, returning (ok_flags, mode, target_or_code, rest_args)."""
     after_dd = skip_next = False
@@ -580,10 +546,6 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
 
 def _has_unquoted_cmd_subst(cmd: str) -> bool:
     return bool(cmd) and parse_shell_command(cmd).has_cmd_subst
-
-
-def _has_unquoted_or_operator(cmd: str) -> bool:
-    return bool(cmd) and parse_shell_command(cmd).has_or
 
 
 def _strip_shell_quoted_literals(cmd: str) -> str:
