@@ -74,9 +74,9 @@ TRIVIAL_TEST_FLAG_RE = re.compile(
     re.I,
 )
 GROUNDED_SPEC_SECTION_PATTERNS = (
-    re.compile(r"(?im)(?:^|[^A-Za-z0-9])signatures?(?:$|[^A-Za-z0-9])"),
-    re.compile(r"(?im)(?:^|[^A-Za-z0-9])(?:pitfalls?|invariants?)(?:$|[^A-Za-z0-9])"),
-    re.compile(r"(?im)(?:^|[^A-Za-z0-9])verification(?:$|[^A-Za-z0-9])"),
+    ("SIGNATURES", re.compile(r"(?im)^(?:#{1,6}\s*|\*\*)?(?:signatures?|api|interfaces?|contracts?)(?:$|[^A-Za-z0-9])")),
+    ("PITFALLS/INVARIANTS", re.compile(r"(?im)^(?:#{1,6}\s*|\*\*)?(?:pitfalls?|invariants?|edge[\s_-]+cases?|risks?|constraints?)(?:$|[^A-Za-z0-9])")),
+    ("VERIFICATION", re.compile(r"(?im)^(?:#{1,6}\s*|\*\*)?(?:verification|tests?|testing|acceptance(?:[\s_-]+criteria)?)(?:$|[^A-Za-z0-9])")),
 )
 UUID_RE = re.compile(r"\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.I)
 SUBAGENT_SPAWN_RE = re.compile(

@@ -348,12 +348,12 @@ def _validate_spec_file_header(
             content = resolved_path.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError):
             return None, f"[ORCHESTRATOR GUARD] SPEC_FILE '{raw_val}' could not be read."
-        for pattern in GROUNDED_SPEC_SECTION_PATTERNS:
-            if not pattern.search(content):
-                return None, (
-                    f"[ORCHESTRATOR GUARD] SPEC_FILE '{resolved_path.name}' is missing required "
-                    "grounded sections (SIGNATURES, PITFALLS/INVARIANTS, VERIFICATION)."
-                )
+        missing = [name for name, pattern in GROUNDED_SPEC_SECTION_PATTERNS if not pattern.search(content)]
+        if missing:
+            return None, (
+                f"[ORCHESTRATOR GUARD] SPEC_FILE '{resolved_path.name}' is missing required "
+                f"grounded sections ({', '.join(missing)})."
+            )
     return str(resolved_path), None
 
 
@@ -678,17 +678,10 @@ def _lookup_recipient_meta(payload: Dict[str, Any], state: Dict[str, Any], recip
 
 
 def _sync_sibling_recipient_state(
-    payload: Dict[str, Any],
-    raw_recipient: str,
-    recipient: str,
-    parsed_allowed: Optional[List[str]],
-    stage_match: Optional[re.Match[str]],
-    reactivate_impl: bool,
-    deferred_actions: Optional[List[Callable[[], None]]],
-    *,
-    spec_file: Optional[str] = None,
-    reuse_count: Optional[int] = None,
-    reuse_call_ids: Optional[List[str]] = None,
+    payload: Dict[str, Any], raw_recipient: str, recipient: str, parsed_allowed: Optional[List[str]],
+    stage_match: Optional[re.Match[str]], reactivate_impl: bool, deferred_actions: Optional[List[Callable[[], None]]],
+    *, spec_file: Optional[str] = None, reuse_count: Optional[int] = None, reuse_call_ids: Optional[List[str]] = None,
+    bump_dispatch: bool = False, known_recipient: bool = False,
 ) -> None:
     artifact_dir = payload.get("artifactDirectoryPath")
     if not artifact_dir or not raw_recipient:
@@ -707,6 +700,9 @@ def _sync_sibling_recipient_state(
         def _sync() -> None:
             with state_transaction(sib_state_file):
                 sib_state = _load_state(sib_state_file)
+                should_bump = bump_dispatch and (known_recipient or bool(sib_state.get("is_subagent_session")) or isinstance(sib_state.get("self_subagent_meta"), dict))
+                if parsed_allowed is None and stage_val is None and not reactivate_impl and not spec_file and reuse_count is None and reuse_call_ids is None and not should_bump:
+                    return
                 meta = sib_state.get("self_subagent_meta")
                 if not isinstance(meta, dict):
                     meta = sib_state["self_subagent_meta"] = {}
@@ -725,6 +721,8 @@ def _sync_sibling_recipient_state(
                     meta["reuse_count"] = reuse_count
                 if reuse_call_ids is not None:
                     meta["reuse_call_ids"] = list(reuse_call_ids)[-MAX_IMPLEMENTER_REUSE_TURNS:]
+                if should_bump:
+                    meta["dispatch_epoch"] = int(meta.get("dispatch_epoch", 0) or 0) + 1
                 _save_state(sib_state_file, sib_state)
 
         if deferred_actions is not None:
@@ -894,13 +892,18 @@ def _handle_send_message(
     if parsed_allowed is not None and subagent_info:
         subagent_info["allowed_files"] = parsed_allowed
         local_dirty = True
+    known_recipient = isinstance(subagent_info, dict) or bool(recipient_meta)
+    if is_root and isinstance(subagent_info, dict):
+        subagent_info["dispatch_epoch"] = int(subagent_info.get("dispatch_epoch", 0) or 0) + 1
+        local_dirty = True
     if local_dirty:
         _save_state(payload, state)
 
-    if parsed_allowed is not None or stage_match is not None or (is_root and spec_file and recipient_meta) or (recipient_type == "implementer" and recipient_meta):
+    if parsed_allowed is not None or stage_match is not None or (is_root and spec_file and recipient_meta) or (recipient_type == "implementer" and recipient_meta) or is_root:
         _sync_sibling_recipient_state(
             payload, raw_recipient or "", recipient, parsed_allowed, stage_match, recipient_type == "implementer", deferred_actions,
             spec_file=spec_file if is_root else None, reuse_count=new_reuse_count, reuse_call_ids=new_reuse_call_ids,
+            bump_dispatch=is_root, known_recipient=known_recipient,
         )
     return {"decision": "allow"}
 

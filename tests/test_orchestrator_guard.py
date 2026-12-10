@@ -193,11 +193,19 @@ class TestOrchestratorGuard(unittest.TestCase):
         self._reg_sub("implementer", sub_cid, "flash")
         res_1 = self._pre_inv(cid=sub_cid, invocationNum=1)
         self.assertIn("injectSteps", res_1)
+        self.assertEqual(len(res_1["injectSteps"]), 1)
         self.assertIn("Subagent context isolation active", res_1["injectSteps"][0]["ephemeralMessage"])
         self.assertEqual(self._pre_inv(cid=sub_cid, invocationNum=1), {})
-        res_3 = self._pre_inv(cid=sub_cid, invocationNum=2)
-        self.assertIn("injectSteps", res_3)
-        self.assertIn("Subagent context isolation active", res_3["injectSteps"][0]["ephemeralMessage"])
+        self.assertEqual(self._pre_inv(cid=sub_cid, invocationNum=2), {})
+        self.assertEqual(self._pre_inv(cid=sub_cid, invocationNum=3), {})
+
+        res_msg = self._pre("send_message", {"Recipient": sub_cid, "Message": "Proceed with next step."})
+        self.assertEqual(res_msg["decision"], "allow")
+        res_reinject = self._pre_inv(cid=sub_cid, invocationNum=4)
+        self.assertIn("injectSteps", res_reinject)
+        self.assertEqual(len(res_reinject["injectSteps"]), 1)
+        self.assertIn("Subagent context isolation active", res_reinject["injectSteps"][0]["ephemeralMessage"])
+        self.assertEqual(self._pre_inv(cid=sub_cid, invocationNum=5), {})
 
     def test_pre_invocation_pro_vs_non_pro_and_dedup(self) -> None:
         # Root on a Pro model returns {}
@@ -4805,6 +4813,126 @@ class TestOrchestratorGuard(unittest.TestCase):
         self.assertEqual(parent_st["subagents"][child_cid]["type"], "implementer")
         self.assertEqual(parent_st["subagents"][child_cid]["status"], "active")
         self.assertEqual(parent_st.get("pending_spawns"), [])
+
+    def test_p1_real_chat_inactive_session_avoids_state_file_until_activated(self) -> None:
+        chat_p = self._brain_payload("11111111-2222-4333-8444-555555555551", root="p1_inactive/brain", lastUserInput="explain this repo")
+        state_file = Path(chat_p["artifactDirectoryPath"]) / "orchestrator_state.json"
+        logs_dir = Path(chat_p["artifactDirectoryPath"]) / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / "transcript.jsonl").write_text(json.dumps({"type": "USER_INPUT", "content": "explain this repo"}) + "\n", encoding="utf-8")
+
+        self.assertEqual(orchestrator_guard.handle_pre_invocation(chat_p), {})
+        self.assertFalse(state_file.exists())
+
+        no_lui_base = {k: v for k, v in chat_p.items() if k != "lastUserInput"}
+        readme_path = str(orchestrator_guard.PROJECT_ROOT / "README.md")
+        self.assertEqual(self._pre("read_file", {"Path": readme_path}, base=no_lui_base), {"decision": "allow"})
+        self.assertFalse(state_file.exists())
+        self.assertEqual(self._post("read_file", {"Path": readme_path}, output="ok", base=no_lui_base), {})
+        self.assertFalse(state_file.exists())
+        self.assertEqual(self._stop(base=no_lui_base), {})
+        self.assertFalse(state_file.exists())
+
+        self.assertEqual(self._pre_inv(base=no_lui_base, lastUserInput="/philharmonic fix bug", invocationNum=2), {})
+        self.assertTrue(state_file.exists())
+        self.assertTrue(self._load_st(chat_p).get("active"))
+
+        chat_p2 = self._brain_payload("11111111-2222-4333-8444-555555555552", root="p1_inactive/brain", lastUserInput="what is here")
+        logs_dir2 = Path(chat_p2["artifactDirectoryPath"]) / ".system_generated" / "logs"
+        logs_dir2.mkdir(parents=True, exist_ok=True)
+        (logs_dir2 / "transcript.jsonl").write_text(json.dumps({"type": "USER_INPUT", "content": "what is here"}) + "\n", encoding="utf-8")
+        self.assertEqual(orchestrator_guard.handle_pre_invocation(chat_p2), {})
+        self.assertFalse((Path(chat_p2["artifactDirectoryPath"]) / "orchestrator_state.json").exists())
+        skill_path = str(orchestrator_guard.PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra" / "skills" / "philharmonic" / "SKILL.md")
+        self.assertEqual(self._pre("read_file", {"Path": skill_path}, base=chat_p2)["decision"], "allow")
+        self.assertTrue(self._load_st(chat_p2).get("active"))
+
+    def test_p1_isolation_banner_sibling_brain_dispatch_epoch(self) -> None:
+        root_dir = "p1_iso/brain"
+        parent_cid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+        child_cid = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+        parent_p = self._brain_payload(parent_cid, root=root_dir, lastUserInput="/philharmonic work")
+        orchestrator_guard._cli_activate(parent_p)
+        sub_args = self._sub_args(
+            "implementer",
+            "Worker",
+            "flash",
+            "TASK: Edit src/x.py.\nALLOWED_FILES: src/x.py\nRULES:\n1. Edit src/x.py.\nREPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: src/x.py\nVERIFICATION: pytest\nNOTES: ok",
+        )
+        self.assertEqual(self._pre("invoke_subagent", sub_args, call_id="spawn-p1", base=parent_p)["decision"], "allow")
+        self._post("invoke_subagent", sub_args, call_id="spawn-p1", base=parent_p, toolOutput=json.dumps({"message": "Created the following subagent", "conversationId": child_cid}))
+
+        child_p = self._brain_payload(child_cid, root=root_dir, isSubagent=True)
+        r1 = self._pre_inv(base=child_p, invocationNum=1)
+        self.assertEqual(len(r1.get("injectSteps", [])), 1)
+        self.assertEqual(self._pre_inv(base=child_p, invocationNum=2), {})
+        self.assertEqual(self._pre_inv(base=child_p, invocationNum=3), {})
+
+        self.assertEqual(self._pre("send_message", {"Recipient": child_cid, "Message": "Follow-up task."}, base=parent_p)["decision"], "allow")
+        self.assertEqual(self._load_st(child_p)["self_subagent_meta"]["dispatch_epoch"], 1)
+        r4 = self._pre_inv(base=child_p, invocationNum=4)
+        self.assertEqual(len(r4.get("injectSteps", [])), 1)
+        self.assertEqual(self._pre_inv(base=child_p, invocationNum=5), {})
+
+    def test_p1_grounded_spec_heading_synonyms(self) -> None:
+        scratch_dir = Path(self.artifact_dir) / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        syn_spec = scratch_dir / "spec_synonyms.md"
+        syn_spec.write_text("## API\n`def run() -> int`\n\n## EDGE CASES\n- Empty input\n\n## ACCEPTANCE\n- `pytest -q` exits 0\n", encoding="utf-8")
+        ok_prompt = f"TASK: Implement run\nSPEC_FILE: {syn_spec}\nRULES:\n1. Open spec\n2. Run pytest\nREPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: a.py\nVERIFICATION: pytest ok\nNOTES: done"
+        self.assertEqual(self._pre("invoke_subagent", {"TypeName": "implementer", "Prompt": ok_prompt})["decision"], "allow")
+
+        bad_spec = scratch_dir / "spec_missing_verif.md"
+        bad_spec.write_text("## API\n`def run() -> int`\n\n## RISKS\n- None\n", encoding="utf-8")
+        bad_prompt = f"TASK: Implement run\nSPEC_FILE: {bad_spec}\nRULES:\n1. Open spec\n2. Run pytest\nREPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: a.py\nVERIFICATION: pytest ok\nNOTES: done"
+        res_bad = self._pre("invoke_subagent", {"TypeName": "implementer", "Prompt": bad_prompt})
+        self.assertEqual(res_bad["decision"], "deny")
+        self.assertIn("missing required grounded sections", res_bad["reason"])
+
+    def test_p1_cli_model_escalation_audit(self) -> None:
+        root_dir = "p1_audit/brain"
+        parent_p = self._brain_payload("12121212-1212-4121-8121-121212121212", root=root_dir, lastUserInput="/philharmonic audit")
+        orchestrator_guard._cli_activate(parent_p)
+        sub_ok = "sub-flash-ok"
+        sub_esc = "sub-flash-escalated"
+        orchestrator_guard.register_subagent(parent_p, sub_ok, "implementer", "flash")
+        orchestrator_guard.register_subagent(parent_p, sub_esc, "implementer", "flash")
+
+        for cid, model_name in ((sub_ok, "gemini-flash-worker-agy"), (sub_esc, "gemini-4-hydrogen-tiered-high")):
+            logs_dir = Path(self.artifact_dir) / root_dir / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "transcript.jsonl").write_text(json.dumps({"type": "PLANNER_RESPONSE", "model": model_name, "content": "ok"}) + "\n", encoding="utf-8")
+
+        status_out = orchestrator_guard._cli_status(parent_p)
+        self.assertEqual(status_out["modelAudit"]["checked"], 2)
+        self.assertEqual(status_out["modelAudit"]["escalations"], [{"cid": sub_esc, "requested": "flash", "actual": "gemini-4-hydrogen-tiered-high"}])
+        doc_bad = orchestrator_guard._cli_doctor(parent_p)
+        self.assertFalse(doc_bad["healthy"])
+        self.assertTrue(any(sub_esc in issue for issue in doc_bad["issues"]))
+
+        st = self._load_st(parent_p)
+        st["subagents"].pop(sub_esc, None)
+        orchestrator_guard._save_state(parent_p, st)
+        status_clean = orchestrator_guard._cli_status(parent_p)
+        self.assertEqual(status_clean["modelAudit"], {"checked": 1, "escalations": []})
+        self.assertTrue(orchestrator_guard._cli_doctor(parent_p)["healthy"])
+
+    def test_p1_shell_plugin_vs_state_denial_ux(self) -> None:
+        root_p = self._brain_payload("34343434-3434-4343-8343-343434343434", root="p1_shell_ux/brain", lastUserInput="/philharmonic shell ux")
+        orchestrator_guard._cli_activate(root_p)
+
+        for plugin_cmd in (
+            "git add .agents/plugins/philharmonic_orchestra/scripts/guard/policies.py",
+            "git add .agents/hooks.json",
+            "rm -f .agents/plugins/philharmonic_orchestra/scripts/guard/policies.py",
+        ):
+            res_p = self._pre("run_command", {"CommandLine": plugin_cmd}, base=root_p)
+            self.assertEqual(res_p["decision"], "deny", f"Expected deny for {plugin_cmd}")
+            self.assertIn("guard plugin files", res_p["reason"], f"Wrong denial for {plugin_cmd}: {res_p}")
+
+        res_s = self._pre("run_command", {"CommandLine": "echo {} > orchestrator_state.json"}, base=root_p)
+        self.assertEqual(res_s["decision"], "deny")
+        self.assertIn("guard state files", res_s["reason"])
 
 
 if __name__ == "__main__":

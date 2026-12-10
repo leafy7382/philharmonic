@@ -20,7 +20,7 @@ _GUARD_IMPORT_RE = re.compile(
     r"|import\s+(?:\\\r?\n|[^;\n])*\b(?:guard|orchestrator_guard|state_store|identity|policies|verification|constants|model_tiers|cli)\b)"
     r"|(?:^|\s)-[A-Za-z]*m\s*(?:guard|orchestrator_guard|state_store|model_tiers|cli)\b)"
 )
-_AGENTS_STATE_REF_RE = re.compile(r"(?:^|[\s'\"/(=])\.agents(?:/(?:\.state|\*|\.\S*)|(?=$|[\s'\"/;)|&]))")
+_AGENTS_STATE_REF_RE = re.compile(r"(?:^|[\s'\"/(=])\.agents(?:/+(?:\.state|\*|\.\S*|(?=$|[\s'\";)|&]))|(?=$|[\s'\";)|&]))")
 _PLUGIN_MARKERS = ("hooks.json", "philharmonic_orchestra", ".agents/plugins", ".agents/hooks.json")
 
 
@@ -92,48 +92,37 @@ def _is_root_safe_git_stage_commit_chain(
     return True
 
 
-def _shell_targets_guard_or_state(
+def _shell_guard_or_state_violation(
     cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any], wts: List[str], has_unverifiable: bool,
     *, parsed: Optional[Any] = None,
-) -> bool:
-    """Pre-breaker guard-state & plugin self-protection check for run_command."""
+) -> Optional[str]:
+    """Pre-breaker guard-state & plugin self-protection check returning 'plugin', 'state', or None."""
     from guard.path_guards import (
-        _has_shell_path_expansion, _is_guard_plugin_target, _is_guard_state_target,
-        _is_in_allowed_scratch_dir, _resolve_cmd_target,
+        _guard_state_sentinel, _has_shell_path_expansion, _is_guard_plugin_target,
+        _is_guard_state_target, _is_in_allowed_scratch_dir, _resolve_cmd_target,
     )
     from guard.root_allowlist import _UNQUOTED_REDIR_OUT_RE, _is_safe_scratch_python_script_invocation, _is_safe_scratch_shell_subcmd, _is_under_root
     from guard.shell_targets import _is_mutating_or_wrapper_shell_subcmd
     from guard.shell_tokens import _cmd_enters_guard_plugin_cwd, parse_shell_command
 
     p = parsed if parsed is not None else parse_shell_command(cmd)
-    if p.has_nul_surr or p.has_ansi_c:
-        return True
+    if p.has_nul_surr or p.has_ansi_c: return "state"
     same_subs = [s.raw for s in p.subcmds] == list(sub_cmds)
     iter_subs = p.subcmds if same_subs else tuple(s for sc in sub_cmds for s in parse_shell_command(sc).subcmds)
     has_dynamic_verb = any((s.raw_verb and ("$" in s.raw_verb or "`" in s.raw_verb)) or (not s.verb and ("$" in s.raw or "`" in s.raw)) for s in iter_subs)
     is_root = _is_root_orchestrator(payload, state)
-    if is_root and (p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or has_dynamic_verb):
-        return True
-    if is_root and _is_root_safe_git_stage_commit_chain(cmd, p.cleaned, sub_cmds, cwd, payload, parsed=p):
-        return False
-    if any(_is_guard_plugin_target(wt, cwd) or _is_guard_state_target(wt, payload=payload, cwd=cwd) for wt in wts):
-        return True
+    if is_root and (p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or has_dynamic_verb): return "state"
+    if is_root and _is_root_safe_git_stage_commit_chain(cmd, p.cleaned, sub_cmds, cwd, payload, parsed=p): return None
 
     cmd_norm, cmd_lower = cmd.replace("\\", "/"), cmd.lower()
     mentions_state = bool(re.search(r"orchestrator_state\S*", cmd) or ("orchestrator" in cmd_lower and ("state.json" in cmd_lower or "state.lock" in cmd_lower)))
+    sentinel = _guard_state_sentinel()
+    plugin_wt = any(_is_guard_plugin_target(wt, cwd) for wt in wts)
+    if any(_is_guard_state_target(wt, payload=payload, cwd=cwd) and not _is_guard_plugin_target(wt, cwd) and (wt != sentinel or mentions_state or ".agents/.state" in cmd_norm) for wt in wts):
+        return "state"
     if any(_has_shell_path_expansion(wt) for wt in wts):
-        if any(k in cmd_lower for k in ("/tmp", "state.json", "state.lock", "orchestrator", ".agents", "/brain/")):
-            return True
-        if is_root and any(("$" in wt or "`" in wt or "{" in wt) and not _is_in_allowed_scratch_dir(_resolve_cmd_target(wt, cwd), payload, state) for wt in wts):
-            return True
-
-    if has_unverifiable and (
-        bool(_GUARD_IMPORT_RE.search(cmd))
-        or (("import_module" in cmd or "__import__" in cmd) and bool(_GUARD_MOD_RE.search(cmd)))
-        or _cmd_enters_guard_plugin_cwd(sub_cmds, cwd, parsed=(p if same_subs else None))
-        or any(m in cmd_norm or m in cmd for m in _PLUGIN_MARKERS)
-    ):
-        return True
+        if any(k in cmd_lower for k in ("/tmp", "state.json", "state.lock", "orchestrator", ".agents", "/brain/")): return "state"
+        if is_root and any(("$" in wt or "`" in wt or "{" in wt) and not _is_in_allowed_scratch_dir(_resolve_cmd_target(wt, cwd), payload, state) for wt in wts): return "state"
 
     fb_state_dir, agents_dir = (PROJECT_ROOT / ".agents" / ".state").resolve(), (PROJECT_ROOT / ".agents").resolve()
     res_art = brain_root = None
@@ -141,13 +130,9 @@ def _shell_targets_guard_or_state(
         try:
             res_art = Path(os.path.expanduser(str(art_raw))).resolve()
             brain_root = res_art.parent if res_art.parent.name == "brain" else None
-        except (OSError, ValueError):
-            res_art = None
+        except (OSError, ValueError): res_art = None
 
-    refs_state_dir = (
-        ".agents/.state" in cmd_norm or str(fb_state_dir).replace("\\", "/") in cmd_norm
-        or bool(_AGENTS_STATE_REF_RE.search(cmd)) or _is_under_root(cwd, fb_state_dir)
-    )
+    refs_state_dir = ".agents/.state" in cmd_norm or str(fb_state_dir).replace("\\", "/") in cmd_norm or bool(_AGENTS_STATE_REF_RE.search(cmd)) or _is_under_root(cwd, fb_state_dir)
     if not refs_state_dir and res_art is not None:
         art_name = res_art.name
         has_art_ref = len(art_name) >= 6 and art_name in cmd and (mentions_state or "brain" in cmd_lower or "orchestrator" in cmd_lower)
@@ -158,25 +143,25 @@ def _shell_targets_guard_or_state(
     mut_subs: Optional[List[Any]] = None
     if (mentions_state and not has_unverifiable and ">" not in cmd) or (refs_state_dir and not has_unverifiable):
         mut_subs = [s for s in iter_subs if _is_mutating_or_wrapper_shell_subcmd(s.raw, cwd=cwd, payload=payload, parsed_sub=s)]
-    if mentions_state and (has_unverifiable or ">" in cmd or bool(mut_subs)):
-        return True
+    if mentions_state and (has_unverifiable or ">" in cmd or bool(mut_subs)): return "state"
     if refs_state_dir:
-        safe_scratch_py = False
-        if has_unverifiable:
-            safe_scratch_py = _is_safe_scratch_python_script_invocation(cmd, sub_cmds, cwd, payload, state, mentions_state, parsed=p)
-            if not safe_scratch_py:
-                return True
-        if mut_subs and not safe_scratch_py and not all(_is_safe_scratch_shell_subcmd(s.raw, cwd, payload, state, parsed_sub=s) for s in mut_subs):
-            return True
+        safe_scratch_py = has_unverifiable and _is_safe_scratch_python_script_invocation(cmd, sub_cmds, cwd, payload, state, mentions_state, parsed=p)
+        if has_unverifiable and not safe_scratch_py: return "state"
+        if mut_subs and not safe_scratch_py and not all(_is_safe_scratch_shell_subcmd(s.raw, cwd, payload, state, parsed_sub=s) for s in mut_subs): return "state"
         for wt in wts:
-            if _has_shell_path_expansion(wt):
-                return True
+            if _has_shell_path_expansion(wt): return "state"
             rwt = _resolve_cmd_target(wt, cwd)
-            if _is_under_root(rwt, fb_state_dir) or rwt == str(agents_dir) or ((_is_under_root(rwt, res_art) or _is_under_root(rwt, brain_root)) and not _is_in_allowed_scratch_dir(rwt, payload, state)):
-                return True
-        if not wts and _UNQUOTED_REDIR_OUT_RE.search(p.unquoted):
-            return True
-    return False
+            if (wt != sentinel or mentions_state or ".agents/.state" in cmd_norm) and (_is_under_root(rwt, fb_state_dir) or rwt == str(agents_dir) or ((_is_under_root(rwt, res_art) or _is_under_root(rwt, brain_root)) and not _is_in_allowed_scratch_dir(rwt, payload, state))):
+                return "state"
+        if not wts and _UNQUOTED_REDIR_OUT_RE.search(p.unquoted): return "state"
+
+    plugin_unv = has_unverifiable and (bool(_GUARD_IMPORT_RE.search(cmd)) or (("import_module" in cmd or "__import__" in cmd) and bool(_GUARD_MOD_RE.search(cmd))) or _cmd_enters_guard_plugin_cwd(sub_cmds, cwd, parsed=(p if same_subs else None)) or any(m in cmd_norm or m in cmd for m in _PLUGIN_MARKERS))
+    if plugin_wt or plugin_unv: return "plugin"
+    if sentinel in wts:
+        if not mentions_state and not refs_state_dir and (any(m in cmd_norm or m in cmd for m in _PLUGIN_MARKERS) or any(_is_guard_plugin_target(tok, cwd) for s in iter_subs for tok, is_redir, _ in s.raw_tokens if not is_redir)):
+            return "plugin"
+        return "state"
+    return None
 
 
 def _cb_denial(cb: Dict[str, Any], with_replan_hint: bool = False) -> Dict[str, Any]:
@@ -271,7 +256,9 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
             _guard_parsed = parse_shell_command(_guard_cmd)
             _guard_sub_cmds = [s.raw for s in _guard_parsed.subcmds]
             _guard_wts, _guard_has_unv = _extract_shell_write_targets(_guard_cmd, _guard_sub_cmds, cwd=_guard_cwd, payload=payload, parsed=_guard_parsed)
-            if _shell_targets_guard_or_state(_guard_cmd, _guard_sub_cmds, _guard_cwd, payload, state, _guard_wts, _guard_has_unv, parsed=_guard_parsed):
+            if (violation := _shell_guard_or_state_violation(_guard_cmd, _guard_sub_cmds, _guard_cwd, payload, state, _guard_wts, _guard_has_unv, parsed=_guard_parsed)) == "plugin":
+                return {"decision": "deny", "reason": "[ORCHESTRATOR GUARD] Direct modification or staging of guard plugin files ('.agents/plugins/philharmonic_orchestra/' / '.agents/hooks.json') via shell is prohibited."}
+            if violation == "state":
                 return {"decision": "deny", "reason": "[ORCHESTRATOR GUARD] Direct modification of guard state files ('orchestrator_state.json' / 'orchestrator_state.lock') via shell is prohibited."}
 
         cb = _get_circuit_breaker(state, payload)

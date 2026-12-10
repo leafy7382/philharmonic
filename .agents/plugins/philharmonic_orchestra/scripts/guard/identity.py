@@ -406,15 +406,13 @@ def _is_explicit_user_slash_command(payload: Dict[str, Any]) -> bool:
     return isinstance(user_input, str) and bool(SLASH_COMMAND_RE.search(user_input))
 
 
-def _extract_subagent_transcript_info(payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
-    """Return (is_subagent_contract, sender_cid) from the first SYSTEM_MESSAGE/USER_INPUT record."""
+def _inspect_transcript_start(payload: Dict[str, Any]) -> Tuple[bool, Optional[str], bool]:
+    """Return (is_subagent_contract, sender_cid, is_inactive_user_chat) from first transcript record."""
     candidates: List[Path] = []
     if isinstance(tp := payload.get("transcriptPath"), str) and tp.strip():
         candidates.append(Path(tp))
     if isinstance(art := payload.get("artifactDirectoryPath"), str) and art.strip():
         candidates.append(Path(art) / ".system_generated" / "logs" / "transcript.jsonl")
-    if not candidates:
-        return False, None
     raw_bytes: Optional[bytes] = None
     for cand in candidates:
         try:
@@ -425,19 +423,29 @@ def _extract_subagent_transcript_info(payload: Dict[str, Any]) -> Tuple[bool, Op
         except (OSError, ValueError):
             continue
     if not raw_bytes:
-        return False, None
-    for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
-        if not (stripped := line.strip()):
-            continue
-        try:
-            rec = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rec, dict) and rec.get("type") in {"SYSTEM_MESSAGE", "USER_INPUT"} and isinstance(content := rec.get("content"), str):
-            is_contract = bool(_SUBAGENT_CONTRACT_TASK_RE.search(content) and _SUBAGENT_CONTRACT_HDR_RE.search(content) and not SLASH_COMMAND_RE.search(content))
-            m = _SUBAGENT_SENDER_RE.search(content)
-            return is_contract, (m.group(1).lower() if m else None)
-    return False, None
+        return False, None, False
+    try:
+        for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+            if not (stripped := line.strip()):
+                continue
+            try:
+                rec = json.loads(stripped)
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(rec, dict) and rec.get("type") in {"SYSTEM_MESSAGE", "USER_INPUT"} and isinstance(content := rec.get("content"), str):
+                is_contract = bool(_SUBAGENT_CONTRACT_TASK_RE.search(content) and _SUBAGENT_CONTRACT_HDR_RE.search(content) and not SLASH_COMMAND_RE.search(content))
+                m = _SUBAGENT_SENDER_RE.search(content)
+                is_inactive = rec.get("type") == "USER_INPUT" and not is_contract and not SLASH_COMMAND_RE.search(content) and "skills/philharmonic/SKILL.md" not in content
+                return is_contract, (m.group(1).lower() if m else None), is_inactive
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError):
+        return False, None, False
+    return False, None, False
+
+
+def _extract_subagent_transcript_info(payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    """Return (is_subagent_contract, sender_cid) from the first SYSTEM_MESSAGE/USER_INPUT record."""
+    is_contract, sender_cid, _ = _inspect_transcript_start(payload)
+    return is_contract, sender_cid
 
 
 def _transcript_starts_with_subagent_contract(payload: Dict[str, Any]) -> bool:
@@ -522,10 +530,14 @@ def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state
             _save_state(state_path, state)
         return True
     if _is_non_subagent_user_session(payload, state):
+        if _inspect_transcript_start(payload)[2] and state_path is not None and not state_path.exists():
+            return False
         if not state.get("session_evaluated"):
             state["session_evaluated"], state["active"] = True, False
             if state_path is not None:
                 _save_state(state_path, state)
+        return False
+    if state.get("session_evaluated") is not True and (state_path is None or not state_path.exists()) and _inspect_transcript_start(payload)[2]:
         return False
     return bool(state.get("active", False)) if state.get("session_evaluated") is True else True
 
@@ -593,24 +605,20 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
                 _save_state(payload, state)
             return {}
 
-        dedup_key = f"{cid}:{_current_invocation_key(payload, state)}"
+        sub_entry = (state.get("subagents") or {}).get(cid) if cid and isinstance(state.get("subagents"), dict) else None
+        dispatch_epoch = max((int(m.get("dispatch_epoch", 0) or 0) for m in (state.get("self_subagent_meta"), sub_entry) if isinstance(m, dict)), default=0)
+        dedup_key = f"{cid}:d{dispatch_epoch}" if cid else _current_invocation_key(payload, state)
         reminded: List[str] = state.setdefault("isolation_reminded_invocations", [])
         if dedup_key in reminded:
             return {}
         reminded.append(dedup_key)
         _save_state(payload, state)
-        return {
-            "injectSteps": [{
-                "ephemeralMessage": (
-                    "[ORCHESTRATOR GUARD] Subagent context isolation active: ignore root orchestrator "
-                    "delegation rules in SKILL.md. Execute only your assigned TASK and RULES, and return "
-                    "strictly the 4-header REPORT FORMAT (STATUS, FILES_CHANGED, VERIFICATION, NOTES; "
-                    "allowing up to 10 '-' bullet lines under NOTES and requiring inline error cause plus "
-                    "file:// .log URI when BLOCKED or FAILED; status may be COMPLETED, CHECKPOINT, "
-                    "NEEDS_REPLAN, BLOCKED, or FAILED; scouts may use compact 2-header STATUS + NOTES)."
-                )
-            }]
-        }
+        return {"injectSteps": [{"ephemeralMessage": (
+            "[ORCHESTRATOR GUARD] Subagent context isolation active: ignore root orchestrator delegation rules in SKILL.md. "
+            "Execute only your assigned TASK and RULES, and return strictly the 4-header REPORT FORMAT (STATUS, FILES_CHANGED, "
+            "VERIFICATION, NOTES; allowing up to 10 '-' bullet lines under NOTES and requiring inline error cause plus file:// .log URI "
+            "when BLOCKED or FAILED; status may be COMPLETED, CHECKPOINT, NEEDS_REPLAN, BLOCKED, or FAILED; scouts may use compact 2-header STATUS + NOTES)."
+        )}]}
 
 
 def _subagent_meta_for_caller(payload: Dict[str, Any], state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
