@@ -16,7 +16,7 @@ cd philharmonic
 agy
 ```
 
-Type `/philharmonic` in chat to enable the workflow and hook checks for the current conversation. Everything stays inactive until you activate it.
+Type `/philharmonic` in chat to enable the workflow and hook checks for the current conversation. Inactive conversations stay zero-overhead (no `orchestrator_state.json` written on disk) until you activate it.
 
 ### 2. Copy into another project
 
@@ -49,11 +49,11 @@ Once `/philharmonic` is active, the main agent picks a workflow based on the siz
 
 | Situation | Pattern | How it runs |
 | :--- | :--- | :--- |
-| Tiny 1–2 file tweak | **Direct Fast-Path** | Main agent reads up to 400 lines across 8 files, makes up to 2 edits, and runs 1 test check (`exit_plan_mode` relaxes edit/command caps while carrying out an approved plan). |
+| Pure Q&A / repo-meta or tiny 1–2 file tweak | **Direct Fast-Path** | Main agent answers directly or reads up to 600 lines (24 KB) across 8 files, makes up to 2 edits, and runs 1 test check (`exit_plan_mode` relaxes edit/command caps while carrying out an approved plan). |
 | Normal feature or bug fix | **Builder + Verifier** | Write a short spec in `scratch/`, assign one `implementer` to specific files, then spawn a fresh `verifier` (`VERDICT: PASS \| FAIL`) after edits land. |
 | Independent modules | **Parallel Lanes** | Run multiple `implementer`s at the same time with non-overlapping file lists on `inherit`, or give each its own `"branch"`/`"share"` worktree. |
-| Hard optimization / low first-pass odds | **Best of N** | Spawn competing `implementer`s in `"branch"`/`"share"` worktrees with `MODE: BEST_OF_N`, shared `COHORT:`, and an objective `EVAL_CMD:` (each reports `SCORE:`). For > 5 candidates, use `run_workflow`. |
-| Architecture / open-ended design | **Council of Models** | Collect independent drafts via `swarm` or `MODE: COUNCIL` (`research`/`council` proposers), let a blind `judge` pick a winner (`proposer-a`/`b`), write a spec, then build. |
+| Hard optimization / low first-pass odds | **Best of N** | Spawn competing `implementer`s in `"branch"`/`"share"` worktrees with `MODE: BEST_OF_N`, shared `COHORT:`, and an objective `EVAL_CMD:` (each reports `SCORE:`). For > 5 candidates, use `run_workflow`. Full rules in `references/advanced_patterns.md`. |
+| Architecture / open-ended design | **Council of Models** | Collect independent drafts via `swarm` or `MODE: COUNCIL` (`research`/`council` proposers), let a blind `judge` pick a winner (`proposer-a`/`b`), write a spec, then build. Full rules in `references/advanced_patterns.md`. |
 | Large diff or risky refactor | **Review Team** | Spawn parallel `reviewer`s, each with a different `REVIEW_LENS:` (e.g., `security-bypass`, `concurrency-and-state`), returning `APPROVE` or `REQUEST_CHANGES`. |
 
 ### Typical day-to-day flow
@@ -71,9 +71,9 @@ Custom agents (`scout`, `implementer`, `verifier`, `reviewer`, `judge`, `council
 
 | Role | Capability Tier (Default Wire Model) | File Access | Workspace | Job |
 | :--- | :--- | :--- | :--- | :--- |
-| `scout` | `lite` (`flash_lite`) | Read-only | `inherit` | Quick symbol lookups, file slices, and reading `.log`/transcript files |
-| `research` | `standard` (`flash`; `frontier`/`inherit` in `MODE: COUNCIL`) | Scratch (`scratch/*.md`) | `inherit` | Multi-file investigation and Council proposals |
-| `council` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Scratch (`scratch/*.md`) | `inherit` | Council draft writing outside `swarm` |
+| `scout` | `lite` (`flash_lite`) | Read-only | `inherit` | Single-file / single-regex lookups (`<= 1` read call) and targeted `.log`/transcript slicing |
+| `research` | `standard` (`flash`; `frontier`/`inherit` in `MODE: COUNCIL`) | Read-only (built-in) | `inherit` | Multi-file investigation, bulk log analysis, and Council proposals |
+| `council` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Scratch (`scratch/*.md`) | `inherit` | Scratch markdown notes and Council draft writing outside `swarm` (`EnableWriteTools: true`) |
 | `implementer` | `standard` (`flash`; `frontier` only in `MODE: BEST_OF_N`) | Scoped by `ALLOWED_FILES:` | `inherit`, `branch`, or `share` | Editing code and running tests |
 | `verifier` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only | `inherit` | Independent pass/fail verification after edits |
 | `reviewer` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only | `inherit` | Focused review with a unique `REVIEW_LENS:` |
@@ -102,11 +102,11 @@ export PHILHARMONIC_MODEL_STANDARD=hydrogen
 
 Instead of playing catch-up with shell blacklists, shell and script checks are allowlist-based:
 
-- **Main agent (`run_command`)**: Can run declarative read-only inspection verbs, `git` read commands, non-interactive `git add <paths>` / `git commit -m/-F` (explicit workspace files only, never `.agents/.state`), safe non-force `git push` (force, delete, mirror, custom-URL, and `--no-verify` pushes remain blocked), real test/lint commands, `orchestrator_guard.py doctor|status`, and `scratch/` file commands. Inline `python3 -c`, shell wrappers (`bash -c`, `sh -c`, `eval`), `tar`/`unzip`/`find`/`xargs`, `awk`/`sed`, heredocs/`$()`/backticks, and mutating shell tools (`rm`, `mv`, `cp`, `rsync`, `patch`, `dd`) are denied and must be delegated to an `implementer`.
-- **Read-only & scratch subagents**: Locked to the same read-only shell allowlist (plus `scratch/*.md` writes for `research` and `council`). Raw `.log` and `transcript*.jsonl` reads are blocked for the main agent and routed through `scout`.
-- **Implementers**: Can edit files and run simple file-targeting shell commands (`sed -i`, `touch`, `cp`, `rm`, `mv`, `chmod`, `dd`) only inside their single-line `ALLOWED_FILES:` list (exact paths, directory prefixes, or simple globs; brace expansion `{a,b}` and POSIX classes `[:...:]` fail closed). Editing plugin files requires listing the exact file paths in `ALLOWED_FILES:`.
+- **Main agent (`run_command`)**: Can run declarative read-only inspection verbs, `git` read commands, non-interactive `git add <paths>` / `git commit -m/-F` (explicit workspace files only, never `.agents/.state`, `.agents/hooks.json`, or `.agents/plugins/philharmonic_orchestra/` — plugin vs. state violations report distinct denial messages), safe non-force `git push` (force, delete, mirror, custom-URL, and `--no-verify` pushes remain blocked), real test/lint commands, `orchestrator_guard.py doctor|status`, and `scratch/` file commands. Inline `python3 -c`, shell wrappers (`bash -c`, `sh -c`, `eval`), `tar`/`unzip`/`find`/`xargs`, `awk`/`sed`, heredocs/`$()`/backticks, and mutating shell tools (`rm`, `mv`, `cp`, `rsync`, `patch`, `dd`) are denied and must be delegated to an `implementer`.
+- **Read-only & scratch subagents**: Locked to the same read-only shell allowlist (plus `scratch/*.md` writes for custom `council` workers with `EnableWriteTools: true`; built-in `research` is read-only). Raw `.log` and `transcript*.jsonl` reads are blocked for the main agent and routed through `scout` (`<= 1` targeted slice), `research`, or `run_workflow`.
+- **Implementers**: Can edit files, run benign `python3 <artifactDirectoryPath>/scratch/<script>.py` helpers (scripts referencing guard/state files or inline `python3 -c` remain denied), and run simple file-targeting shell commands (`sed -i`, `touch`, `cp`, `rm`, `mv`, `chmod`, `dd`) only inside their single-line `ALLOWED_FILES:` list (exact paths, directory prefixes, or simple globs; brace expansion `{a,b}` and POSIX classes `[:...:]` fail closed). Editing plugin files requires listing the exact file paths in `ALLOWED_FILES:`.
 - **Workflow boundaries & paths**: `run_workflow` enforces role/scope gates (`scout`/`verifier`/`reviewer`/`judge`/`research`/`council`, `ALLOWED_FILES:`, plan scope), `EVAL_CMD:` safety, and `Cwd`/`ScriptPath` boundaries against allowed roots and guard files rather than AST-emulating script bodies. Lightweight workspace root checks (`..` escapes or outside paths) pair with OS sandbox confinement to prompt or deny out-of-workspace access.
-- **Safety nets**: State is stored with file locking and atomic writes in `<artifactDirectoryPath>/orchestrator_state.json`. Verification goes stale whenever code changes, `implementer` reuse via `send_message` is capped at 2 follow-ups and blocked from crossing `SPEC_FILE:` phase boundaries, 2 consecutive failures trip a circuit breaker (with a 1-shot `REPLAN:` reset; isolated per candidate cohort in Best-of-N), and uncleaned `"branch"`/`"share"` worktrees block `Stop`. Memory or recursion exhaustion in the guard itself fails closed (`deny`).
+- **Safety nets & scaling**: State is stored with file locking and atomic writes in `<artifactDirectoryPath>/orchestrator_state.json`. Verification goes stale whenever code changes, `implementer` reuse via `send_message` is capped at 2 follow-ups and blocked from crossing `SPEC_FILE:` phase boundaries, 2 consecutive failures trip a circuit breaker (with a 1-shot `REPLAN:` reset; isolated per candidate cohort in Best-of-N), consecutive `Stop` retries for `report` and `receipt` cap at 2 to prevent infinite loops, and uncleaned `"branch"`/`"share"` worktrees block `Stop`. Subagent context-isolation banners deduplicate once per dispatch (re-armed on `send_message`), long root sessions emit non-blocking context-checkpoint nudges every 25 subagents or 200 invocations, and memory or recursion exhaustion in the guard itself fails closed (`deny`).
 
 ---
 
@@ -137,12 +137,13 @@ REPORT FORMAT:
 STATUS: COMPLETED | CHECKPOINT | NEEDS_REPLAN | BLOCKED | FAILED
 FILES_CHANGED: <comma-separated paths or NONE>
 VERIFICATION: <command run and result>
-NOTES: <summary (VERDICT: ... or SCORE: ...; <= 10 `- ` bullets), or error + file://.log URI if BLOCKED/FAILED>
+NOTES: <summary (VERDICT: ... or SCORE: ..., up to 10 `- ` bullets, <= 2400 chars total), or error + file://.log URI if BLOCKED/FAILED>
 ```
 
 Quick rules that trip people up:
 - **`ALLOWED_FILES:` must be on one comma-separated line** — multi-line YAML bullet lists are ignored by the header parser.
-- **`SPEC_FILE:` needs three sections**: `SIGNATURES`, `PITFALLS`/`INVARIANTS`, and `VERIFICATION`.
+- **`SPEC_FILE:` needs three sections** (synonyms accepted): `SIGNATURES` (`API`, `INTERFACES`, `CONTRACTS`), `PITFALLS`/`INVARIANTS` (`EDGE CASES`, `RISKS`, `CONSTRAINTS`), and `VERIFICATION` (`TESTS`, `TESTING`, `ACCEPTANCE`).
+- **Direct final-response delivery**: Subagents must deliver their final `STATUS:` report in their final assistant response (`<= 2400` chars) and must not split payload data into `send_message` followed by final text.
 - **Anonymous Councils**: Never mention model/provider names (`claude`, `gpt`, `gemini`, `flash`, `hydrogen`, `carbon`, `neon`, `argon`, or configured custom model names) inside `judge` prompts, `swarm` briefs, or council roster names (`proposer-a`, `judge-1` are fine).
 - **Failure reports**: `implementer` `BLOCKED`/`FAILED` reports require both a reason and a `file://.../*.log` link; read-only and scratch roles only need a short explanation. `scout` can reply with just `STATUS:` and `NOTES:`.
 
@@ -152,6 +153,7 @@ Quick rules that trip people up:
 
 ```bash
 # Inspect or manage guard state for the current workspace
+# (`status` includes `modelAudit`; `doctor` flags silent flash -> heavy-model escalations)
 python3 .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py status
 python3 .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py doctor
 python3 .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py activate
@@ -159,6 +161,8 @@ python3 .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py dea
 python3 .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py reset
 
 # Run the unit test suite
+python3 -m pytest -q
+# Or with stdlib unittest:
 python3 -m unittest discover -s tests
 ```
 
@@ -179,22 +183,24 @@ python3 -m unittest discover -s tests
 │           │   ├── orchestrator_guard.py       # Hook entrypoint (fail-closed on memory/recursion errors)
 │           │   └── guard/
 │           │       ├── __init__.py             # Public guard package exports
-│           │       ├── cli.py                  # status | activate | deactivate | reset | doctor
-│           │       ├── constants.py            # Shared patterns and limits
+│           │       ├── cli.py                  # status (with modelAudit) | activate | deactivate | reset | doctor
+│           │       ├── constants.py            # Shared patterns, heading synonyms, and limits
 │           │       ├── model_tiers.py          # Tier registry, models.json/env overrides & dynamic leak patterns
 │           │       ├── state_store.py          # Locked atomic JSON state persistence and pruning
-│           │       ├── identity.py             # Session/subagent binding and lightweight workspace root checks
+│           │       ├── identity.py             # Session/subagent binding, transcript checks, and checkpoint nudges
 │           │       ├── path_guards.py          # Allowlist, scratch, simple glob, and protected-path checks
 │           │       ├── ast_guard.py            # Test command and test-runner argument checks
 │           │       ├── shell_tokens.py         # Shell tokenizer, env unwrapping, and EVAL_CMD checks
 │           │       ├── shell_targets.py        # Shell write-target extraction for implementers
 │           │       ├── root_allowlist.py       # Declarative closed-world allowlists for main agent & read-only roles
-│           │       ├── subagent_policy.py      # Subagent, swarm, council, budget & workflow boundary policies
-│           │       ├── verification.py         # Post-tool test receipts, stop gates & diff auditing
-│           │       └── policies.py             # Pre-tool policy dispatcher and guard self-protection
+│           │       ├── subagent_policy.py      # Subagent, swarm, council, budget, scratch-py & workflow policies
+│           │       ├── verification.py         # Post-tool ID pairing, test receipts, capped stop gates & diff auditing
+│           │       └── policies.py             # Pre-tool policy dispatcher and guard plugin/state self-protection
 │           └── skills/
 │               └── philharmonic/
-│                   └── SKILL.md                # Coordinator instructions and pattern flowchart
+│                   ├── SKILL.md                # Slim core coordinator instructions and pattern flowchart
+│                   └── references/
+│                       └── advanced_patterns.md # On-demand Best-of-N and Council of Models specifications
 └── tests/
     └── test_orchestrator_guard.py              # Full guard unit test suite
 ```
