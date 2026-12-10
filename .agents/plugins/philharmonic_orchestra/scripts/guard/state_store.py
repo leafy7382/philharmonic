@@ -1,21 +1,15 @@
 """State persistence, JSON transactions, and per-process flock management."""
 from __future__ import annotations
 
-import contextlib
-import fcntl
-import json
-import os
+import contextlib, fcntl, json, os, re, threading, time
 from pathlib import Path
-import threading
-import time
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
-from guard.constants import (
-    MAX_STATE_INVOCATION_HISTORY,
-    MAX_STATE_LIST_ENTRIES,
-    PENDING_SPAWN_TTL_SECONDS,
-    PROJECT_ROOT,
-)
+from guard.constants import MAX_STATE_INVOCATION_HISTORY, MAX_STATE_LIST_ENTRIES, PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT, SLASH_COMMAND_RE
+
+_SUBAGENT_CONTRACT_TASK_RE = re.compile(r"(?:^\s*|\bcontent=)TASK:\s*\S", re.M)
+_SUBAGENT_CONTRACT_HDR_RE = re.compile(r"(?:^\s*|\bcontent=)(?:ALLOWED_FILES|REPORT FORMAT|RULES|REVIEW_LENS|SPEC_FILE):", re.M)
+_SUBAGENT_SENDER_RE = re.compile(r"\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.I)
 
 _LOCK_REGISTRY: Dict[str, Dict[str, Any]] = {}
 _LOCK_REGISTRY_LOCK = threading.RLock()
@@ -250,26 +244,53 @@ def _save_state(payload_or_path: Any, state: Dict[str, Any]) -> None:
 
 def _get_circuit_breaker(state: Dict[str, Any], payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     cb_root = state.get("circuit_breaker")
-    if not isinstance(cb_root, dict):
-        cb_root = {}
-        state["circuit_breaker"] = cb_root
+    if not isinstance(cb_root, dict): cb_root = state["circuit_breaker"] = {}
     if "failure_streak" not in cb_root:
-        cb_root.clear()
-        cb_root.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0})
-    if not isinstance(cb_root.get("seen_failures"), list):
-        cb_root["seen_failures"] = []
+        cb_root.clear(); cb_root.update({"failure_streak": 0, "tripped": False, "seen_failures": [], "last_error": "", "replan_count": 0})
+    if not isinstance(cb_root.get("seen_failures"), list): cb_root["seen_failures"] = []
     cb_root.setdefault("replan_count", 0)
     return cb_root
 
 
 def _get_test_receipt(state: Dict[str, Any], payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     receipt_root = state.get("test_receipt")
-    if not isinstance(receipt_root, dict):
-        receipt_root = {}
-        state["test_receipt"] = receipt_root
+    if not isinstance(receipt_root, dict): receipt_root = state["test_receipt"] = {}
     if "dirty" not in receipt_root:
         prev_epoch = receipt_root.get("mutation_epoch", 0)
-        receipt_root.clear()
-        receipt_root.update({"dirty": False, "verified": False, "last_mutated_file": "", "last_test_cmd": "", "mutation_epoch": prev_epoch})
+        receipt_root.clear(); receipt_root.update({"dirty": False, "verified": False, "last_mutated_file": "", "last_test_cmd": "", "mutation_epoch": prev_epoch})
     receipt_root.setdefault("mutation_epoch", 0)
     return receipt_root
+
+
+def _inspect_transcript_start(payload: Dict[str, Any]) -> Tuple[bool, Optional[str], bool]:
+    """Return (is_subagent_contract, sender_cid, is_inactive_user_chat) from first transcript record."""
+    tp, art = payload.get("transcriptPath"), payload.get("artifactDirectoryPath")
+    candidates = ([Path(tp)] if isinstance(tp, str) and tp.strip() else []) + ([Path(art) / ".system_generated" / "logs" / "transcript.jsonl"] if isinstance(art, str) and art.strip() else [])
+    raw_bytes: Optional[bytes] = None
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                with cand.open("rb") as fh: raw_bytes = fh.read(16384)
+                break
+        except (OSError, ValueError): continue
+    if not raw_bytes: return False, None, False
+    try:
+        for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
+            if not (stripped := line.strip()): continue
+            try: rec = json.loads(stripped)
+            except (ValueError, json.JSONDecodeError): continue
+            if isinstance(rec, dict) and rec.get("type") in {"SYSTEM_MESSAGE", "USER_INPUT"} and isinstance(content := rec.get("content"), str):
+                is_contract = bool(_SUBAGENT_CONTRACT_TASK_RE.search(content) and _SUBAGENT_CONTRACT_HDR_RE.search(content) and not SLASH_COMMAND_RE.search(content))
+                m = _SUBAGENT_SENDER_RE.search(content)
+                return is_contract, (m.group(1).lower() if m else None), (rec.get("type") == "USER_INPUT" and not is_contract and not SLASH_COMMAND_RE.search(content) and "skills/philharmonic/SKILL.md" not in content)
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError): return False, None, False
+    return False, None, False
+
+
+def _extract_subagent_transcript_info(payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    is_contract, sender_cid, _ = _inspect_transcript_start(payload)
+    return is_contract, sender_cid
+
+
+def _transcript_starts_with_subagent_contract(payload: Dict[str, Any]) -> bool:
+    return _extract_subagent_transcript_info(payload)[0]

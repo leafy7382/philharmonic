@@ -5011,6 +5011,95 @@ class TestOrchestratorGuard(unittest.TestCase):
                 if p.exists():
                     p.unlink()
 
+    def test_hardening_doc_drift_constants_parity(self) -> None:
+        import re
+        import guard.constants as c
+
+        root = orchestrator_guard.PROJECT_ROOT
+        skill_text = (root / ".agents" / "plugins" / "philharmonic_orchestra" / "skills" / "philharmonic" / "SKILL.md").read_text(encoding="utf-8")
+        readme_text = (root / "README.md").read_text(encoding="utf-8")
+
+        for doc_name, text in (("SKILL.md", skill_text), ("README.md", readme_text)):
+            self.assertIn("references/advanced_patterns.md", text, doc_name)
+            self.assertRegex(text, rf"\b{c.MAX_DIRECT_READ_LINES}\$?\s*lines\b", doc_name)
+            self.assertRegex(text, rf"\b{c.MAX_DIRECT_READ_BYTES // 1024}(?:\\text\{{)?\s*KB", doc_name)
+            self.assertRegex(text, rf"\b{c.MAX_DIRECT_READ_FILES}\$?\s*(?:workspace )?files\b", doc_name)
+            self.assertRegex(text, rf"\b{c.MAX_SUBAGENT_REPORT_CHARS}\b", doc_name)
+            self.assertRegex(text, rf"\b{c.MAX_REPORT_BULLET_LINES}\s*(?:`- `\s*bullet|bullet)", doc_name)
+            self.assertRegex(text, rf"\b{c.MAX_CONSECUTIVE_FAILURES}\s*(?:consecutive )?failures\b", doc_name)
+
+        self.assertRegex(skill_text, rf"(?:<=|\\le)\s*{c.MAX_DIRECT_MUTATION_FILES}\$?\s*(?:workspace )?files\b")
+        self.assertRegex(skill_text, rf"(?:<=|\\le)\s*{c.MAX_DIRECT_COMMANDS}\$?\s*non-git commands\b")
+        self.assertRegex(readme_text, rf"\bup to {c.MAX_DIRECT_MUTATION_FILES} edits\b")
+        self.assertRegex(readme_text, rf"\bevery {c.CONTEXT_CHECKPOINT_SPAWN_INTERVAL} subagents\b")
+        self.assertRegex(readme_text, rf"\bor {c.CONTEXT_CHECKPOINT_INVOCATION_INTERVAL} invocations\b")
+        self.assertRegex(readme_text, rf"\bcap at {c.MAX_CONSECUTIVE_STOP_BLOCKS}\b")
+
+    def test_hardening_stale_active_implementer_reconciliation(self) -> None:
+        def _impl_entry(allowed_line: str, role: str = "Worker") -> dict:
+            return self._sub_args(
+                "implementer", role, "flash",
+                f"TASK: Implement {role}.\nALLOWED_FILES: {allowed_line}\nRULES:\n1. Edit assigned files.\n2. Run tests.\n"
+                "REPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: a.py\nVERIFICATION: ok\nNOTES: done",
+            )
+
+        root_dir = "hardening_stale/brain"
+        parent_p = self._brain_payload("parent-stale-rec", root=root_dir, lastUserInput="/philharmonic work")
+        orchestrator_guard._cli_activate(parent_p)
+
+        def _write_sib_tr(cid: str, records: list) -> None:
+            logs_dir = Path(self.artifact_dir) / root_dir / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "transcript.jsonl").write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+        self._reg_sub("implementer", "sub-stale-1", "flash", payload=parent_p, allowed_files=["src/a.py"], status="active")
+        _write_sib_tr("sub-stale-1", [{"type": "PLANNER_RESPONSE", "content": "STATUS: BLOCKED\nFILES_CHANGED: NONE\nVERIFICATION: failed\nNOTES: err file:///tmp/fail.log"}])
+        self.assertEqual(self._pre("invoke_subagent", _impl_entry("src/a.py", role="Fresh A"), call_id="rec-a", base=parent_p)["decision"], "allow")
+        self.assertEqual(self._load_st(parent_p)["subagents"]["sub-stale-1"]["status"], "completed")
+
+        self._reg_sub("implementer", "sub-stale-2", "flash", payload=parent_p, allowed_files=["src/b.py"], status="active")
+        sib2_p = self._brain_payload("sub-stale-2", root=root_dir)
+        orchestrator_guard._save_state(sib2_p, {"self_subagent_meta": {"type": "implementer", "status": "completed"}})
+        self.assertEqual(self._pre("invoke_subagent", _impl_entry("src/b.py", role="Fresh B"), call_id="rec-b", base=parent_p)["decision"], "allow")
+        self.assertEqual(self._load_st(parent_p)["subagents"]["sub-stale-2"]["status"], "completed")
+
+        for cid, fname, recs in (
+            ("sub-active-tc", "src/c1.py", [{"type": "PLANNER_RESPONSE", "tool_calls": [{"name": "read_file"}], "content": "STATUS: COMPLETED\nNOTES: ok"}]),
+            ("sub-active-ckpt", "src/c2.py", [{"type": "PLANNER_RESPONSE", "content": "STATUS: CHECKPOINT\nFILES_CHANGED: src/c2.py\nVERIFICATION: ok\nNOTES: mid-flight"}]),
+            ("sub-active-gen", "src/c3.py", [{"type": "PLANNER_RESPONSE", "content": "STATUS: COMPLETED\nNOTES: ok"}, {"type": "GENERIC", "content": "tool output"}]),
+        ):
+            self._reg_sub("implementer", cid, "flash", payload=parent_p, allowed_files=[fname], status="active")
+            _write_sib_tr(cid, recs)
+            denial = self._pre("invoke_subagent", _impl_entry(fname, role=f"Overlap {cid}"), call_id=f"deny-{cid}", base=parent_p)
+            self.assertEqual(denial["decision"], "deny", f"Expected deny for active {cid}")
+            self.assertIn("Overlapping ALLOWED_FILES", denial["reason"])
+            self.assertEqual(self._load_st(parent_p)["subagents"][cid]["status"], "active")
+
+        self._reg_sub("implementer", "sub-msg-target", "flash", payload=parent_p, allowed_files=["src/t.py"], status="completed")
+        self._reg_sub("implementer", "sub-stale-msg", "flash", payload=parent_p, allowed_files=["src/d.py"], status="active")
+        _write_sib_tr("sub-stale-msg", [{"type": "PLANNER_RESPONSE", "tool_calls": [], "content": "STATUS: COMPLETED\nFILES_CHANGED: src/d.py\nVERIFICATION: ok\nNOTES: done"}])
+        self.assertEqual(self._pre("send_message", {"Recipient": "sub-msg-target", "Message": "ALLOWED_FILES: src/d.py\nTake over d.py."}, base=parent_p)["decision"], "allow")
+        self.assertEqual(self._load_st(parent_p)["subagents"]["sub-stale-msg"]["status"], "completed")
+        res_msg_deny = self._pre("send_message", {"Recipient": "sub-msg-target", "Message": "ALLOWED_FILES: src/c2.py\nConflict c2.py."}, base=parent_p)
+        self.assertEqual(res_msg_deny["decision"], "deny")
+        self.assertIn("Overlapping ALLOWED_FILES", res_msg_deny["reason"])
+
+    def test_hardening_transcript_helpers_moved_to_state_store(self) -> None:
+        import guard.constants as guard_constants
+        import guard.identity as identity_mod
+        import guard.state_store as state_store_mod
+
+        for name in ("_inspect_transcript_start", "_extract_subagent_transcript_info", "_transcript_starts_with_subagent_contract"):
+            fn_store = getattr(state_store_mod, name)
+            fn_ident = getattr(identity_mod, name)
+            self.assertEqual(fn_store.__module__, "guard.state_store")
+            self.assertIs(fn_ident, fn_store)
+        for pat_name in ("_SUBAGENT_CONTRACT_TASK_RE", "_SUBAGENT_CONTRACT_HDR_RE", "_SUBAGENT_SENDER_RE"):
+            self.assertIs(getattr(identity_mod, pat_name), getattr(state_store_mod, pat_name))
+
+        identity_lines = (Path(guard_constants.SCRIPT_DIR) / "guard" / "identity.py").read_text(encoding="utf-8").splitlines()
+        self.assertLess(len(identity_lines), 790)
+
 
 if __name__ == "__main__":
     unittest.main()

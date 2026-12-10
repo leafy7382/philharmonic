@@ -11,11 +11,12 @@ from guard.constants import (
     PROJECT_ROOT, SCRATCH_ONLY_SUBAGENT_TYPES, SLASH_COMMAND_RE, STRICT_READONLY_SUBAGENT_TYPES,
     SUBAGENT_SPAWN_RE, UUID_RE, infer_subagent_tier,
 )
-from guard.state_store import _current_invocation_key, _has_other_locked_path, _load_state, _save_state, _state_file_path, state_transaction
-
-_SUBAGENT_CONTRACT_TASK_RE = re.compile(r"(?:^\s*|\bcontent=)TASK:\s*\S", re.M)
-_SUBAGENT_CONTRACT_HDR_RE = re.compile(r"(?:^\s*|\bcontent=)(?:ALLOWED_FILES|REPORT FORMAT|RULES|REVIEW_LENS|SPEC_FILE):", re.M)
-_SUBAGENT_SENDER_RE = re.compile(r"\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b", re.I)
+from guard.state_store import (
+    _SUBAGENT_CONTRACT_HDR_RE, _SUBAGENT_CONTRACT_TASK_RE, _SUBAGENT_SENDER_RE,
+    _current_invocation_key, _extract_subagent_transcript_info, _has_other_locked_path,
+    _inspect_transcript_start, _load_state, _save_state, _state_file_path,
+    _transcript_starts_with_subagent_contract, state_transaction,
+)
 
 
 def _resolved_workspace_paths(raw_wps: Any) -> List[Path]:
@@ -405,53 +406,6 @@ def _is_explicit_user_slash_command(payload: Dict[str, Any]) -> bool:
         return False
     user_input = payload.get("lastUserInput")
     return isinstance(user_input, str) and bool(SLASH_COMMAND_RE.search(user_input))
-
-
-def _inspect_transcript_start(payload: Dict[str, Any]) -> Tuple[bool, Optional[str], bool]:
-    """Return (is_subagent_contract, sender_cid, is_inactive_user_chat) from first transcript record."""
-    candidates: List[Path] = []
-    if isinstance(tp := payload.get("transcriptPath"), str) and tp.strip():
-        candidates.append(Path(tp))
-    if isinstance(art := payload.get("artifactDirectoryPath"), str) and art.strip():
-        candidates.append(Path(art) / ".system_generated" / "logs" / "transcript.jsonl")
-    raw_bytes: Optional[bytes] = None
-    for cand in candidates:
-        try:
-            if cand.is_file():
-                with cand.open("rb") as fh:
-                    raw_bytes = fh.read(16384)
-                break
-        except (OSError, ValueError):
-            continue
-    if not raw_bytes:
-        return False, None, False
-    try:
-        for line in raw_bytes.decode("utf-8", errors="replace").splitlines():
-            if not (stripped := line.strip()):
-                continue
-            try:
-                rec = json.loads(stripped)
-            except (ValueError, json.JSONDecodeError):
-                continue
-            if isinstance(rec, dict) and rec.get("type") in {"SYSTEM_MESSAGE", "USER_INPUT"} and isinstance(content := rec.get("content"), str):
-                is_contract = bool(_SUBAGENT_CONTRACT_TASK_RE.search(content) and _SUBAGENT_CONTRACT_HDR_RE.search(content) and not SLASH_COMMAND_RE.search(content))
-                m = _SUBAGENT_SENDER_RE.search(content)
-                is_inactive = rec.get("type") == "USER_INPUT" and not is_contract and not SLASH_COMMAND_RE.search(content) and "skills/philharmonic/SKILL.md" not in content
-                return is_contract, (m.group(1).lower() if m else None), is_inactive
-    except (OSError, ValueError, UnicodeError, json.JSONDecodeError):
-        return False, None, False
-    return False, None, False
-
-
-def _extract_subagent_transcript_info(payload: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
-    """Return (is_subagent_contract, sender_cid) from the first SYSTEM_MESSAGE/USER_INPUT record."""
-    is_contract, sender_cid, _ = _inspect_transcript_start(payload)
-    return is_contract, sender_cid
-
-
-def _transcript_starts_with_subagent_contract(payload: Dict[str, Any]) -> bool:
-    """Return True iff the transcript's initial SYSTEM_MESSAGE/USER_INPUT matches a subagent contract."""
-    return _extract_subagent_transcript_info(payload)[0]
 
 
 def _is_slash_command_triggered(payload: Dict[str, Any]) -> bool:

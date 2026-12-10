@@ -19,8 +19,9 @@ from guard.constants import (
     get_model_tier_map, infer_subagent_tier, resolve_model_tiers, select_target_tier,
 )
 from guard.identity import (
-    _get_subagent_type, _is_root_orchestrator, _is_scout_subagent, _is_scratch_only_subagent,
-    _is_strict_readonly_subagent, _is_within_allowed_roots, _read_sibling_snapshot, _sync_subagents_from_transcript,
+    _brain_dir_from_artifact, _get_subagent_type, _is_root_orchestrator, _is_scout_subagent,
+    _is_scratch_only_subagent, _is_strict_readonly_subagent, _is_within_allowed_roots,
+    _read_sibling_snapshot, _sync_subagents_from_transcript,
 )
 from guard.path_guards import (
     _extract_target_path, _find_allowed_files_overlap, _get_subagent_allowed_files, _has_shell_path_expansion,
@@ -223,21 +224,14 @@ def _expand_swarm_worker_names(args: Dict[str, Any]) -> List[str]:
 
 
 def _record_council_member(
-    state: Dict[str, Any],
-    council_id: str,
-    member_name: str,
-    council_role: Optional[str],
-    model: str,
-    is_judge_type: bool = False,
+    state: Dict[str, Any], council_id: str, member_name: str,
+    council_role: Optional[str], model: str, is_judge_type: bool = False,
 ) -> None:
     """Record a proposer/judge member and model in state['councils'][council_id]."""
-    council_entry = state.setdefault("councils", {}).setdefault(
+    entry = state.setdefault("councils", {}).setdefault(
         council_id, {"proposers": [], "judges": [], "models": [], "created_at": time.time()}
     )
-    proposers = council_entry.setdefault("proposers", [])
-    judges = council_entry.setdefault("judges", [])
-    synthesizers = council_entry.setdefault("synthesizers", [])
-    models = council_entry.setdefault("models", [])
+    proposers, judges, synthesizers, models = (entry.setdefault(k, []) for k in ("proposers", "judges", "synthesizers", "models"))
     if council_role == "judge" or (council_role is None and is_judge_type):
         bucket = judges
     elif council_role == "synthesizer":
@@ -257,25 +251,52 @@ def _compute_prompt_hash(prompt_text: str) -> str:
     if not prompt_text:
         return ""
     import hashlib
-
     return hashlib.sha256(str(prompt_text or "").encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
 
 
+def _is_sibling_subagent_finished(payload: Dict[str, Any], cid: str) -> bool:
+    """Return True iff sibling brain state or final transcript record shows cid finished."""
+    _, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
+    if brain_dir is None or not cid:
+        return False
+    sib_dir = brain_dir / cid
+    try:
+        sib_data = _read_sibling_snapshot(sib_dir / "orchestrator_state.json")
+        if isinstance(sib_data, dict) and isinstance(meta := sib_data.get("self_subagent_meta"), dict) and meta.get("status") == "completed":
+            return True
+        if not (tr_path := sib_dir / ".system_generated" / "logs" / "transcript.jsonl").is_file():
+            return False
+        with tr_path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 16384), os.SEEK_SET)
+            tail_bytes = fh.read()
+        last_rec: Optional[Dict[str, Any]] = None
+        for line in tail_bytes.decode("utf-8", errors="replace").splitlines():
+            if (s := line.strip()):
+                try:
+                    if isinstance(rec := json.loads(s), dict):
+                        last_rec = rec
+                except (ValueError, json.JSONDecodeError):
+                    continue
+        return bool(
+            last_rec is not None and last_rec.get("type") == "PLANNER_RESPONSE" and not last_rec.get("tool_calls")
+            and isinstance(content := last_rec.get("content"), str)
+            and re.search(r"(?m)^\s*STATUS:\s*(?:COMPLETED|BLOCKED|FAILED)\b", content)
+        )
+    except (OSError, ValueError, UnicodeError, json.JSONDecodeError):
+        return False
+
+
 def _iter_active_subagents(
-    state: Dict[str, Any],
-    batch_entries: Optional[List[Dict[str, Any]]] = None,
-    exclude_cid: Optional[str] = None,
-    exclude_call_sigs: Optional[Set[str]] = None,
+    state: Dict[str, Any], batch_entries: Optional[List[Dict[str, Any]]] = None,
+    exclude_cid: Optional[str] = None, exclude_call_sigs: Optional[Set[str]] = None,
+    payload: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Collect active worker records from batch_entries, non-expired pending_spawns, and active subagents."""
     active: List[Dict[str, Any]] = [e for e in (batch_entries or []) if isinstance(e, dict)]
     now = time.time()
     for pending in (state.get("pending_spawns") or []):
-        if not isinstance(pending, dict):
-            continue
-        if exclude_call_sigs and pending.get("call_sig") in exclude_call_sigs:
-            continue
-        if pending.get("status", "active") != "active":
+        if not isinstance(pending, dict) or (exclude_call_sigs and pending.get("call_sig") in exclude_call_sigs) or pending.get("status", "active") != "active":
             continue
         if (spawned_at := pending.get("spawned_at")) is not None:
             try:
@@ -284,14 +305,16 @@ def _iter_active_subagents(
             except (ValueError, TypeError):
                 pass
         active.append(pending)
-
-    norm_exclude = (exclude_cid or "").strip().lower()
-    raw_subs = state.get("subagents")
+    norm_exclude, raw_subs, reconciled = (exclude_cid or "").strip().lower(), state.get("subagents"), False
     if isinstance(raw_subs, dict):
         for cid, entry in raw_subs.items():
-            if isinstance(entry, dict) and (not norm_exclude or str(cid).strip().lower() != norm_exclude):
-                if entry.get("status") == "active":
-                    active.append(entry)
+            if isinstance(entry, dict) and (not norm_exclude or str(cid).strip().lower() != norm_exclude) and entry.get("status", "active") == "active":
+                if payload is not None and _is_sibling_subagent_finished(payload, str(cid)):
+                    entry["status"], reconciled = "completed", True
+                    continue
+                active.append(entry)
+    if reconciled and payload is not None:
+        _save_state(payload, state)
     return active
 
 
@@ -461,7 +484,7 @@ def _validate_and_prepare_subagent_entry(
             return _entry_deny(f"[ORCHESTRATOR GUARD] Reviewer '{role_label}' requires a non-empty 'REVIEW_LENS: <lens>' header (e.g., 'REVIEW_LENS: security').")
 
     active_workers = (
-        _iter_active_subagents(state, batch_entries=batch_entries, exclude_call_sigs=exclude_call_sigs)
+        _iter_active_subagents(state, batch_entries=batch_entries, exclude_call_sigs=exclude_call_sigs, payload=payload)
         if state is not None or batch_entries
         else []
     )
@@ -849,7 +872,7 @@ def _handle_send_message(
         effective_allowed = parsed_allowed if parsed_allowed is not None else recipient_meta.get("allowed_files")
         target_ws = str(recipient_meta.get("workspace") or "inherit").strip().lower()
         if effective_allowed:
-            for other in _iter_active_subagents(state, exclude_cid=recipient):
+            for other in _iter_active_subagents(state, exclude_cid=recipient, payload=payload):
                 if str(other.get("type_name") or other.get("type") or "").strip().lower() != "implementer":
                     continue
                 other_allowed = other.get("allowed_files")
