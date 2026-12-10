@@ -9,7 +9,7 @@ from guard.constants import (
     ALLOWED_SYSTEM_PATH_PREFIXES, CONTEXT_CHECKPOINT_INVOCATION_INTERVAL, CONTEXT_CHECKPOINT_SPAWN_INTERVAL,
     ISOLATED_WORKSPACES, MAX_CONSECUTIVE_FAILURES, MAX_STATE_LIST_ENTRIES, PENDING_SPAWN_TTL_SECONDS,
     PROJECT_ROOT, SCRATCH_ONLY_SUBAGENT_TYPES, SLASH_COMMAND_RE, STRICT_READONLY_SUBAGENT_TYPES,
-    SUBAGENT_SPAWN_RE, UUID_RE, infer_subagent_tier,
+    SUBAGENT_SPAWN_RE, UUID_RE,
 )
 from guard.state_store import (
     _SUBAGENT_CONTRACT_HDR_RE, _SUBAGENT_CONTRACT_TASK_RE, _SUBAGENT_SENDER_RE,
@@ -36,7 +36,7 @@ def _brain_dir_from_artifact(artifact_dir: Any) -> Tuple[Optional[Path], Optiona
     if not artifact_dir:
         return None, None
     try:
-        resolved_art = Path(artifact_dir).resolve()
+        resolved_art = Path(os.path.expanduser(str(artifact_dir))).resolve()
         return resolved_art, (resolved_art.parent if resolved_art.parent.name == "brain" else None)
     except (OSError, ValueError):
         return None, None
@@ -133,7 +133,7 @@ def _command_stays_in_workspace(command_line: str, cwd: str, roots: List[Path], 
 
     cur_dir = str(base_dir)
     for sub in p.subcmds:
-        new_cwd, is_cd, cd_unv = _advance_effective_cwd(sub.raw, cur_dir, None, parsed_sub=sub)
+        new_cwd, is_cd, cd_unv = _advance_effective_cwd(sub.raw, cur_dir, parsed_sub=sub)
         if is_cd:
             if cd_unv or not _in_bounds(new_cwd, allow_sys=True):
                 return False
@@ -171,8 +171,10 @@ def _normalize_subagent_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
         normalized["type"] = normalized["type_name"]
     if raw_tier := str(normalized.get("model_tier") or "").strip().lower():
         normalized["model_tier"] = raw_tier
-    elif inferred := infer_subagent_tier(normalized.get("model"), normalized.get("type_name") or normalized.get("type")):
-        normalized["model_tier"] = inferred
+    else:
+        from guard.model_tiers import infer_subagent_tier
+        if inferred := infer_subagent_tier(normalized.get("model"), normalized.get("type_name") or normalized.get("type")):
+            normalized["model_tier"] = inferred
     for field_name in ("candidate_id", "council_id", "council_role"):
         if meta.get(field_name) is not None:
             if val := str(meta[field_name]).strip():
@@ -461,12 +463,15 @@ def _bind_root_session_if_unset(payload: Dict[str, Any], state: Dict[str, Any]) 
 
 def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state_path: Optional[Path] = None) -> bool:
     """Activate, pass through, or mark inactive based on slash command, subagent, or root session state."""
-    if _is_explicit_user_slash_command(payload):
+    def _activate_root() -> bool:
         state["active"] = state["session_evaluated"] = True
         _bind_root_session_if_unset(payload, state)
         if state_path is not None:
             _save_state(state_path, state)
         return True
+
+    if _is_explicit_user_slash_command(payload):
+        return _activate_root()
     if state.get("active") is True:
         return True
     if _is_known_subagent(payload, state) or _transcript_starts_with_subagent_contract(payload):
@@ -479,11 +484,7 @@ def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state
             _save_state(state_path, state)
         return True
     if _is_slash_command_triggered(payload):
-        state["active"] = state["session_evaluated"] = True
-        _bind_root_session_if_unset(payload, state)
-        if state_path is not None:
-            _save_state(state_path, state)
-        return True
+        return _activate_root()
     if _is_non_subagent_user_session(payload, state):
         if _inspect_transcript_start(payload)[2] and state_path is not None and not state_path.exists():
             return False
@@ -497,12 +498,18 @@ def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state
     return bool(state.get("active", False)) if state.get("session_evaluated") is True else True
 
 
+def _load_active_session_state(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Load state and activate/verify session inside a state_transaction; return state or None if inactive."""
+    state_path = _state_file_path(payload)
+    state = _load_state(payload)
+    return state if _ensure_session_active(payload, state, state_path) else None
+
+
 def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Handle pre-invocation hook: track root/plan state or inject subagent isolation reminder."""
     _preclaim_subagent_meta(payload)
     with state_transaction(payload):
-        state_path, state = _state_file_path(payload), _load_state(payload)
-        if not _ensure_session_active(payload, state, state_path):
+        if (state := _load_active_session_state(payload)) is None:
             return {}
         cid = str(payload.get("conversationId") or "").strip().lower()
 

@@ -736,7 +736,7 @@ def _strip_shell_quoted_literals(cmd: str) -> str:
     return parse_shell_command(cmd).unquoted if cmd else ""
 
 
-def _advance_effective_cwd(sc: str, current_cwd: str, dir_stack: Optional[List[str]] = None, payload: Optional[Dict[str, Any]] = None, *, parsed_sub: Optional[ParsedSubcmd] = None) -> Tuple[str, bool, bool]:
+def _advance_effective_cwd(sc: str, current_cwd: str, *, parsed_sub: Optional[ParsedSubcmd] = None) -> Tuple[str, bool, bool]:
     if (sub := _first_subcmd(sc, parsed_sub)) is None or sub.verb not in {"cd", "pushd", "popd"}:
         return current_cwd, False, False
     if sub.unwrap_unv or sub.verb in {"pushd", "popd"} or not _is_canonical_cmd_path(sub.verb, sub.raw_verb): return current_cwd, True, True
@@ -757,7 +757,7 @@ def _cmd_enters_guard_plugin_cwd(sub_cmds: List[str], cwd: str, *, parsed: Optio
     subs = parsed.subcmds if parsed is not None else tuple(s for sc in sub_cmds for s in parse_shell_command(sc).subcmds)
     for sub in subs:
         if sub.subshell_opens or sub.subshell_closes: return True
-        eff, is_cd, cd_unv = _advance_effective_cwd(sub.raw, eff, None, None, parsed_sub=sub)
+        eff, is_cd, cd_unv = _advance_effective_cwd(sub.raw, eff, parsed_sub=sub)
         if is_cd and (cd_unv or _is_guard_plugin_cwd(eff)): return True
     return False
 
@@ -893,7 +893,7 @@ def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str
         if (matched_decl := next((d for d in declared if stripped == d or stripped.startswith(d + " ")), None)) is not None:
             if _is_trivial_eval_subcmd(stripped, parsed_sub=sub_for_stripped) or TRIVIAL_TEST_FLAG_RE.search(stripped[len(matched_decl) :]) or (check_next and s.next_delim in ("|", "|&", ";", "\n", "||", "&")): return False
             matched_eval = True; continue
-        next_dir, is_cd, cd_unv = _advance_effective_cwd(stripped, cur_eval_dir, None, parsed_sub=sub_for_stripped)
+        next_dir, is_cd, cd_unv = _advance_effective_cwd(stripped, cur_eval_dir, parsed_sub=sub_for_stripped)
         if is_cd and not cd_unv and ((nd := Path(next_dir).resolve()) == (pr := PROJECT_ROOT.resolve()) or pr in nd.parents) and not _is_staging_or_tmp_path(str(nd), {}):
             cur_eval_dir = str(nd); continue
         return False

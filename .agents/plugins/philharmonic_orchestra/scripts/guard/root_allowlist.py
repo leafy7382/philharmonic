@@ -230,7 +230,7 @@ def _is_root_allowlisted_command(
         if not allowed_sc and is_canon and (verb in SAFE_READONLY_SHELL_VERBS or verb in _READONLY_VERB_BLOCKED_FLAGS):
             allowed_sc = _is_safe_readonly_verb_invocation(verb, arg_tokens, arg_uq)
         if not allowed_sc and is_canon and verb == "cd":
-            new_dir, is_cd_cmd, cd_unv = _advance_effective_cwd(sc, cur_dir, None, payload, parsed_sub=sub)
+            new_dir, is_cd_cmd, cd_unv = _advance_effective_cwd(sc, cur_dir, parsed_sub=sub)
             if is_cd_cmd and not cd_unv and not _is_guard_plugin_cwd(new_dir) and not _is_staging_or_tmp_path(new_dir, payload) and _is_within_allowed_roots(new_dir, _allowed_roots(payload)):
                 cur_dir, allowed_sc = new_dir, True
         if not allowed_sc:

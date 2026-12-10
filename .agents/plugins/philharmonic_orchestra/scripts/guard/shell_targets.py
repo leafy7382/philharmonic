@@ -222,7 +222,7 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
         if verb and Path(raw_tok).name.lower() != "orchestrator_guard.py" and not _is_canonical_cmd_path(verb, raw_tok):
             has_unv = _flag_prot([raw_tok, *args]) or True
 
-        new_cwd, is_cd, cd_unv = _advance_effective_cwd(sc, eff_cwd, None, safe_payload, parsed_sub=sub)
+        new_cwd, is_cd, cd_unv = _advance_effective_cwd(sc, eff_cwd, parsed_sub=sub)
         if is_cd:
             eff_cwd, cwd_unknown = new_cwd, cwd_unknown or cd_unv
             if verb in {"pushd", "popd"}: has_unv = True

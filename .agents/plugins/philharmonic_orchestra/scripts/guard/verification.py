@@ -17,16 +17,16 @@ from guard.constants import (
     _count_early_test_returns, _extract_call_id, _is_sandbox_boundary_error, _strip_comments,
 )
 from guard.identity import (
-    _apply_cohort_outcome, _ensure_session_active, _first_active_pending_idx,
+    _apply_cohort_outcome, _brain_dir_from_artifact, _first_active_pending_idx,
     _get_subagent_type, _is_known_subagent, _is_root_orchestrator, _is_scout_subagent,
-    _mark_subagent_status_in_parent_brain, _normalize_subagent_meta,
+    _load_active_session_state, _mark_subagent_status_in_parent_brain, _normalize_subagent_meta,
     _preclaim_subagent_meta, _read_sibling_snapshot,
     _record_cohort_outcome_in_parent_brain, _sync_subagents_from_transcript,
     _workspaces_compatible,
 )
 from guard.state_store import (
     _current_invocation_key, _get_circuit_breaker, _get_test_receipt,
-    _has_other_locked_path, _load_state, _save_state, _state_file_path, state_transaction,
+    _has_other_locked_path, _load_state, _save_state, state_transaction,
 )
 
 
@@ -476,18 +476,15 @@ def _propagate_receipt_to_parent_brain(
     bump_epoch: bool = True,
 ) -> None:
     """Propagate subagent workspace code mutation / test verification receipts to parent brain state."""
-    artifact_dir = payload.get("artifactDirectoryPath")
-    if not artifact_dir:
+    resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
+    if resolved_art is None or brain_dir is None:
         return
     try:
-        resolved_art = Path(artifact_dir).resolve()
-        if resolved_art.parent.name != "brain":
-            return
         current_state = _load_state(payload)
         _is_known_subagent(payload, current_state)
         parent_cid = str((current_state.get("self_subagent_meta") or {}).get("parent_conversation_id") or "").strip().lower()
         cid = str(payload.get("conversationId") or "").strip().lower()
-        for sibling_state_path in resolved_art.parent.glob("*/orchestrator_state.json"):
+        for sibling_state_path in brain_dir.glob("*/orchestrator_state.json"):
             if sibling_state_path.parent == resolved_art or _has_other_locked_path(sibling_state_path):
                 continue
             with state_transaction(sibling_state_path):
@@ -666,7 +663,7 @@ def _has_unsafe_test_cwd(cmd: str, cmd_cwd: str, payload: Dict[str, Any], *, par
     if p.has_subshell:
         return True
     for sub in p.subcmds:
-        cur, is_cd, cd_unv = _advance_effective_cwd(sub.raw, cur, None, payload, parsed_sub=sub)
+        cur, is_cd, cd_unv = _advance_effective_cwd(sub.raw, cur, parsed_sub=sub)
         if is_cd and (cd_unv or _is_guard_plugin_cwd(cur) or _is_staging_or_tmp_path(_resolve_cmd_target(".", cur), payload)):
             return True
     return False
@@ -676,9 +673,7 @@ def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
     _preclaim_subagent_meta(payload)
     deferred_propagations: List[Dict[str, Any]] = []
     with state_transaction(payload):
-        state_path = _state_file_path(payload)
-        state = _load_state(payload)
-        if not _ensure_session_active(payload, state, state_path):
+        if (state := _load_active_session_state(payload)) is None:
             return {}
         raw_tc = payload.get("toolCall")
         tool_call = raw_tc if isinstance(raw_tc, dict) else {}
@@ -1006,9 +1001,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
     state_snapshot: Dict[str, Any] = {}
 
     with state_transaction(payload):
-        state_path = _state_file_path(payload)
-        state = _load_state(payload)
-        if not _ensure_session_active(payload, state, state_path):
+        if (state := _load_active_session_state(payload)) is None:
             return {}
         raw_term = payload.get("terminationReason")
         termination_reason = raw_term if isinstance(raw_term, str) else ""

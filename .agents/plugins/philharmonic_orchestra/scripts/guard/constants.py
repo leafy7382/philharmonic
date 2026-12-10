@@ -5,22 +5,6 @@ from pathlib import Path
 import re
 from typing import Any, Dict
 
-from guard.model_tiers import (
-    ALLOWED_BEST_OF_N_TIERS,
-    ALLOWED_COUNCIL_PROPOSER_TIERS,
-    ALLOWED_HIGH_REASONING_TIERS,
-    ALLOWED_STANDARD_SUBAGENT_TIERS,
-    DEFAULT_TIER_BY_TYPE,
-    get_blind_judge_leak_patterns,
-    get_council_name_leak_re,
-    get_model_alias_map,
-    get_model_for_tier,
-    get_model_tier_map,
-    infer_subagent_tier,
-    resolve_model_tiers,
-    select_target_tier,
-)
-
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 
 STRICT_READONLY_SUBAGENT_TYPES = {"scout", "verifier", "reviewer", "judge"}

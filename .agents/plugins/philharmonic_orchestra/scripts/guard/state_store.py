@@ -114,6 +114,19 @@ def _safe_close_lock(fd: int, unlock: bool = False) -> None:
             pass
 
 
+def _acquire_file_lock(lock_path: Path, mode: int) -> int:
+    """Open and flock lock_path with mode (LOCK_EX/LOCK_SH); return fd or -1 on OSError."""
+    fd = -1
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
+        fcntl.flock(fd, mode)
+        return fd
+    except OSError:
+        _safe_close_lock(fd)
+        return -1
+
+
 @contextlib.contextmanager
 def state_transaction(payload_or_path: Any):
     """Re-entrant cross-process lock manager for state file read-modify-write transactions."""
@@ -123,14 +136,7 @@ def state_transaction(payload_or_path: Any):
         if (entry := _LOCK_REGISTRY.get(canon_key)) is not None:
             entry["depth"] += 1
         else:
-            fd = -1
-            try:
-                lock_path.parent.mkdir(parents=True, exist_ok=True)
-                fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            except OSError:
-                pass
-            _LOCK_REGISTRY[canon_key] = {"fd": fd, "depth": 1}
+            _LOCK_REGISTRY[canon_key] = {"fd": _acquire_file_lock(lock_path, fcntl.LOCK_EX), "depth": 1}
     try:
         yield
     finally:
@@ -205,14 +211,11 @@ def _load_state(payload_or_path: Any) -> Dict[str, Any]:
 
     if already_locked:
         return _read_locked()
-    fd = -1
-    try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o666)
-        fcntl.flock(fd, fcntl.LOCK_SH)
-        return _read_locked()
-    except OSError:
+    fd = _acquire_file_lock(lock_path, fcntl.LOCK_SH)
+    if fd < 0:
         return _default_state()
+    try:
+        return _read_locked()
     finally:
         _safe_close_lock(fd, unlock=True)
 

@@ -6,17 +6,20 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from guard.constants import (
-    ALLOWED_BEST_OF_N_TIERS, ALLOWED_COUNCIL_PROPOSER_TIERS, ALLOWED_HIGH_REASONING_TIERS,
-    ALLOWED_STANDARD_SUBAGENT_TIERS, COHORT_HEADER_RE, COUNCIL_ID_HEADER_RE, COUNCIL_ROLE_HEADER_RE,
-    DEFAULT_TIER_BY_TYPE, DEFAULT_UNBOUNDED_READ_BYTES, DEFAULT_UNBOUNDED_READ_LINES, DIR_LIST_TOOLS,
+    COHORT_HEADER_RE, COUNCIL_ID_HEADER_RE, COUNCIL_ROLE_HEADER_RE,
+    DEFAULT_UNBOUNDED_READ_BYTES, DEFAULT_UNBOUNDED_READ_LINES, DIR_LIST_TOOLS,
     EVAL_CMD_HEADER_RE, FORBIDDEN_DIRECT_READ_RE, GROUNDED_SPEC_SECTION_PATTERNS, HIGH_REASONING_READONLY_TYPES,
     ISOLATED_WORKSPACES, MAX_DIRECT_COMMANDS, MAX_DIRECT_MUTATION_FILES, MAX_DIRECT_READ_BYTES,
     MAX_DIRECT_READ_FILES, MAX_DIRECT_READ_LINES, MAX_IMPLEMENTER_REUSE_TURNS, MODE_HEADER_RE, MUTATION_TOOLS,
     MUTATION_VERBS_RE, NUMBERED_RULE_RE, PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT, READONLY_NON_VERIFICATION_TYPES,
     READ_TOOLS, REPLAN_IF_HEADER_RE, REVIEW_LENS_HEADER_RE, SCRATCH_ONLY_SUBAGENT_TYPES, SEARCH_TOOLS,
     SPEC_FILE_HEADER_RE, STAGE_HEADER_RE, STRICT_READONLY_SUBAGENT_TYPES, _extract_call_id,
-    get_blind_judge_leak_patterns, get_council_name_leak_re, get_model_alias_map, get_model_for_tier,
-    get_model_tier_map, infer_subagent_tier, resolve_model_tiers, select_target_tier,
+)
+from guard.model_tiers import (
+    ALLOWED_BEST_OF_N_TIERS, ALLOWED_COUNCIL_PROPOSER_TIERS, ALLOWED_HIGH_REASONING_TIERS,
+    ALLOWED_STANDARD_SUBAGENT_TIERS, DEFAULT_TIER_BY_TYPE, get_blind_judge_leak_patterns,
+    get_council_name_leak_re, get_model_alias_map, get_model_for_tier, get_model_tier_map,
+    infer_subagent_tier, resolve_model_tiers, select_target_tier,
 )
 from guard.identity import (
     _brain_dir_from_artifact, _get_subagent_type, _is_root_orchestrator, _is_scout_subagent,
@@ -343,9 +346,7 @@ def _is_simple_readonly_task(type_name: str, prompt_text: str) -> bool:
     return not MUTATION_VERBS_RE.search(cleaned_prompt) and rule_count <= 3
 
 
-def _validate_spec_file_header(
-    prompt_text: str, type_name: str, payload: Optional[Dict[str, Any]] = None
-) -> Tuple[Optional[str], Optional[str]]:
+def _validate_spec_file_header(prompt_text: str, type_name: str) -> Tuple[Optional[str], Optional[str]]:
     """Validate SPEC_FILE: header. Returns (resolved_spec_path_str, error_reason)."""
     raw_val = _parse_header(prompt_text, SPEC_FILE_HEADER_RE)
     if not raw_val:
@@ -705,16 +706,13 @@ def _sync_sibling_recipient_state(
     *, spec_file: Optional[str] = None, reuse_count: Optional[int] = None, reuse_call_ids: Optional[List[str]] = None,
     bump_dispatch: bool = False, known_recipient: bool = False,
 ) -> None:
-    artifact_dir = payload.get("artifactDirectoryPath")
-    if not artifact_dir or not raw_recipient:
+    _, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
+    if brain_dir is None or not raw_recipient:
         return
     try:
-        resolved_art = Path(artifact_dir).resolve()
-        if resolved_art.parent.name != "brain":
-            return
-        sib_state_file = resolved_art.parent / raw_recipient / "orchestrator_state.json"
+        sib_state_file = brain_dir / raw_recipient / "orchestrator_state.json"
         if not sib_state_file.exists() and recipient != raw_recipient:
-            sib_state_file = resolved_art.parent / recipient / "orchestrator_state.json"
+            sib_state_file = brain_dir / recipient / "orchestrator_state.json"
         if not sib_state_file.exists():
             return
         stage_val = stage_match.group(1).strip() if stage_match is not None else None
@@ -815,7 +813,7 @@ def _handle_send_message(
     if is_blind_judge_recipient and (leak := _detect_blind_judge_leak(message, payload=payload)):
         return _deny(f"[ORCHESTRATOR GUARD] Blind judging violation: judge prompt leaks model identity ('{leak}'). Anonymize proposals before invoking judge.")
 
-    spec_file, spec_err = _validate_spec_file_header(message, recipient_type, payload)
+    spec_file, spec_err = _validate_spec_file_header(message, recipient_type)
     if spec_err:
         return _deny(spec_err)
 

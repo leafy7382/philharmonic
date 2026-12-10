@@ -5,13 +5,14 @@ import os, re
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from guard.constants import DIR_LIST_TOOLS, MAX_REPLAN_ATTEMPTS, MUTATION_TOOLS, PROJECT_ROOT, REPLAN_HEADER_RE, SEARCH_TOOLS, get_model_for_tier
+from guard.constants import DIR_LIST_TOOLS, MAX_REPLAN_ATTEMPTS, MUTATION_TOOLS, PROJECT_ROOT, REPLAN_HEADER_RE, SEARCH_TOOLS
 from guard.identity import (
-    _allowed_roots, _bind_root_session_if_unset, _command_stays_in_workspace, _ensure_session_active,
+    _allowed_roots, _bind_root_session_if_unset, _brain_dir_from_artifact, _command_stays_in_workspace,
     _get_subagent_type, _is_known_subagent, _is_root_orchestrator, _is_scratch_only_subagent,
-    _is_strict_readonly_subagent, _is_within_allowed_roots, _preclaim_subagent_meta,
+    _is_strict_readonly_subagent, _is_within_allowed_roots, _load_active_session_state,
+    _preclaim_subagent_meta, _resolved_workspace_paths,
 )
-from guard.state_store import _get_circuit_breaker, _get_test_receipt, _load_state, _save_state, _state_file_path, state_transaction
+from guard.state_store import _get_circuit_breaker, _get_test_receipt, _save_state, state_transaction
 
 _GUARD_MOD_RE = re.compile(r"\b(?:guard|orchestrator_guard|state_store|identity|policies|verification|constants|model_tiers|cli)\b")
 _GUARD_IMPORT_RE = re.compile(
@@ -39,13 +40,7 @@ def _exact_impl_plugin_file_allowed(guard_target: str, payload: Dict[str, Any], 
         resolved_gt = (raw_gt if raw_gt.is_absolute() else (PROJECT_ROOT / raw_gt)).resolve()
         if resolved_gt.is_dir():
             return False
-        search_roots = [PROJECT_ROOT]
-        for wp in (payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), (list, tuple)) else ()):
-            if isinstance(wp, str) and wp:
-                try:
-                    search_roots.append(Path(wp).resolve())
-                except (OSError, ValueError):
-                    pass
+        search_roots = [PROJECT_ROOT, *_resolved_workspace_paths(payload.get("workspacePaths"))]
         for raw_entry in impl_allowed:
             entry = str(raw_entry).strip().strip("`'\"")
             if not entry or entry.upper() == "NONE" or any(ch in entry for ch in "*?["):
@@ -125,12 +120,8 @@ def _shell_guard_or_state_violation(
         if is_root and any(("$" in wt or "`" in wt or "{" in wt) and not _is_in_allowed_scratch_dir(_resolve_cmd_target(wt, cwd), payload, state) for wt in wts): return "state"
 
     fb_state_dir, agents_dir = (PROJECT_ROOT / ".agents" / ".state").resolve(), (PROJECT_ROOT / ".agents").resolve()
-    res_art = brain_root = None
-    if art_raw := payload.get("artifactDirectoryPath"):
-        try:
-            res_art = Path(os.path.expanduser(str(art_raw))).resolve()
-            brain_root = res_art.parent if res_art.parent.name == "brain" else None
-        except (OSError, ValueError): res_art = None
+    art_raw = payload.get("artifactDirectoryPath")
+    res_art, brain_root = _brain_dir_from_artifact(art_raw)
 
     refs_state_dir = ".agents/.state" in cmd_norm or str(fb_state_dir).replace("\\", "/") in cmd_norm or bool(_AGENTS_STATE_REF_RE.search(cmd)) or _is_under_root(cwd, fb_state_dir)
     if not refs_state_dir and res_art is not None:
@@ -178,7 +169,11 @@ def _readonly_denial(payload: Dict[str, Any], state: Dict[str, Any], *, is_scrat
         role_word = "Council" if sub_type == "council" else "Research"
         return {"decision": "deny", "reason": f"[ORCHESTRATOR GUARD] {role_word} subagents may only write markdown reports to <artifactDirectoryPath>/scratch/*.md. Workspace mutations are prohibited."}
     kind = "Shell file mutations" if shell else "File mutations"
-    reason = f"[ORCHESTRATOR GUARD] Scout subagents (Model='{get_model_for_tier('lite')}') are strictly read-only. {kind} are prohibited." if sub_type == "scout" else f"[ORCHESTRATOR GUARD] {sub_type.capitalize()} subagents are strictly read-only. {kind} are prohibited."
+    if sub_type == "scout":
+        from guard.model_tiers import get_model_for_tier
+        reason = f"[ORCHESTRATOR GUARD] Scout subagents (Model='{get_model_for_tier('lite')}') are strictly read-only. {kind} are prohibited."
+    else:
+        reason = f"[ORCHESTRATOR GUARD] {sub_type.capitalize()} subagents are strictly read-only. {kind} are prohibited."
     return {"decision": "deny", "reason": reason}
 
 
@@ -206,9 +201,7 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
     result: Dict[str, Any] = {"decision": "allow"}
 
     with state_transaction(payload):
-        state_path = _state_file_path(payload)
-        state = _load_state(payload)
-        if not _ensure_session_active(payload, state, state_path):
+        if (state := _load_active_session_state(payload)) is None:
             return {"decision": "allow"}
         if not _is_known_subagent(payload, state) and _bind_root_session_if_unset(payload, state):
             _save_state(payload, state)
@@ -371,7 +364,7 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
             target_path = None
             if args:
                 from guard.path_guards import _extract_any_path_arg
-                target_path = _extract_any_path_arg(tool_name, args)
+                target_path = _extract_any_path_arg(args)
             if target_path is not None:
                 if _is_within_allowed_roots(target_path, roots):
                     from guard.subagent_policy import _check_and_record_direct_budget

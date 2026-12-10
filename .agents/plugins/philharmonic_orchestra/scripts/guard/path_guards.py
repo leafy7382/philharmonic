@@ -10,7 +10,7 @@ from guard.constants import (
     ALLOWED_FILES_HEADER_RE, DIR_LIST_TOOLS, MUTATION_TOOLS, PATH_ARG_KEYS,
     PROJECT_ROOT, READ_TOOLS, SCRIPT_DIR, SEARCH_TOOLS,
 )
-from guard.identity import _is_known_subagent, _normalize_subagent_meta, _read_sibling_snapshot, _workspaces_compatible
+from guard.identity import _is_known_subagent, _normalize_subagent_meta, _read_sibling_snapshot, _resolved_workspace_paths, _workspaces_compatible
 from guard.state_store import _save_state
 
 _STATE_NAMES = frozenset({"orchestrator_state.json", "orchestrator_state.lock"})
@@ -100,13 +100,7 @@ def _is_target_in_allowed_files(target: str, allowed_files: List[str], workspace
         target_path = (raw_target if raw_target.is_absolute() else (PROJECT_ROOT / raw_target)).resolve()
     except (OSError, ValueError):
         return False
-    search_roots = [PROJECT_ROOT]
-    for wp in (workspace_paths if isinstance(workspace_paths, (list, tuple)) else ()):
-        if isinstance(wp, str) and wp:
-            try:
-                search_roots.append(Path(wp).resolve())
-            except (OSError, ValueError):
-                pass
+    search_roots = [PROJECT_ROOT, *_resolved_workspace_paths(workspace_paths)]
     for raw_entry in allowed_files:
         if not (entry := str(raw_entry).strip().strip("`'\"")) or entry.upper() == "NONE":
             continue
@@ -246,14 +240,14 @@ def _is_allowed_research_scratch_write(target: str, payload: Dict[str, Any], sta
         return False
 
 
-def _extract_any_path_arg(tool_name: str, args: Dict[str, Any]) -> Optional[str]:
+def _extract_any_path_arg(args: Dict[str, Any]) -> Optional[str]:
     """Return the first present path argument value from PATH_ARG_KEYS, or None."""
     return next((str(args.get(k)) for k in PATH_ARG_KEYS if k in args and args.get(k) is not None), None)
 
 
 def _extract_target_path(tool_name: str, args: Dict[str, Any]) -> str:
     """Extract the target file or directory path for native Antigravity tools."""
-    return (_extract_any_path_arg(tool_name, args) or "") if tool_name in (SEARCH_TOOLS | READ_TOOLS | DIR_LIST_TOOLS | MUTATION_TOOLS) else ""
+    return (_extract_any_path_arg(args) or "") if tool_name in (SEARCH_TOOLS | READ_TOOLS | DIR_LIST_TOOLS | MUTATION_TOOLS) else ""
 
 
 def _resolve_cmd_target(target: str, cwd: str) -> str:
