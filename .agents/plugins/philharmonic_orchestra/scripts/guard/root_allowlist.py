@@ -16,7 +16,9 @@ from guard.path_guards import (
 from guard.shell_targets import _LINTER_VERBS, _is_safe_linter_subcmd, _is_safe_readonly_git_tokens, _parse_git_tokens
 from guard.shell_tokens import (
     FlagSpec, ParsedCommand, ParsedSubcmd, SAFE_READONLY_SHELL_VERBS, _PY_VERB_RE,
-    _advance_effective_cwd, _has_nul_or_surrogate_input, _is_canonical_cmd_path, _is_declared_eval_command, _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
+    _UNQUOTED_REDIR_OUT_RE, _advance_effective_cwd, _has_nul_or_surrogate_input,
+    _is_canonical_cmd_path, _is_declared_eval_command, _parse_python_cli,
+    _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
 )
 
 _ROOT_DEV_META_VERBS = frozenset({
@@ -189,7 +191,7 @@ def _is_root_allowlisted_subcmd(
 
     has_input_redir = sub.has_in_redir
     verb, raw_tok, arg_tokens, arg_uq = sub.verb, sub.raw_verb, list(sub.args), list(sub.arg_uq)
-    if sub.unwrap_unv or sub.opaque or not verb or any(ch in raw_tok for ch in _BAD_VERB_CHARS) or any(
+    if sub.unwrap_unv or sub.opaque or not verb or (any(ch in raw_tok for ch in _BAD_VERB_CHARS) and not (verb == "[" and _is_canonical_cmd_path("[", raw_tok))) or any(
         uq and ("{" in t or "}" in t) and t != "{}" and not _SIMPLE_PARAM_RE.fullmatch(t) for t, uq in zip(arg_tokens, arg_uq)
     ):
         return False, cur_dir
@@ -249,6 +251,13 @@ def _is_root_allowlisted_command(
     use_pipe_meta = [s.raw for s in p.subcmds] == list(sub_cmds)
     iter_subs = p.subcmds if use_pipe_meta else tuple(s for sc in sub_cmds for s in parse_shell_command(sc).subcmds)
     cur_dir = cwd or str(PROJECT_ROOT)
+    if (
+        "{" not in p.unquoted and "}" not in p.unquoted
+        and not _is_guard_plugin_cwd(cur_dir)
+        and not _is_staging_or_tmp_path(_resolve_cmd_target(".", cur_dir), payload)
+        and _is_declared_eval_command(cmd, state, payload, parsed=p)
+    ):
+        return True
     for sub in iter_subs:
         allowed_sc, cur_dir = _is_root_allowlisted_subcmd(
             sub, cur_dir, payload, state,
@@ -272,7 +281,6 @@ def _is_readonly_subagent_allowlisted_command(
     )
 
 
-_UNQUOTED_REDIR_OUT_RE = re.compile(r"(?:^|[^<])(?:[0-9]*>(?!&\d|\s*/dev/null(?=$|[\s;|&)]))|&>|>>|>\|)")
 _SCRATCH_PY_FORBIDDEN_TOKENS = (
     "orchestrator_state", "state.lock", ".agents/.state", ".agents/hooks",
     "hooks.json", "philharmonic_orchestra", "orchestrator_guard", "__import__", "importlib",

@@ -33,6 +33,9 @@ _VENV_RUNNER_BIN_RE = re.compile(r"^(?:python|python3(?:\.\d+)?|pytest)$")
 _VENV_DIR_NAMES = frozenset({".venv", "venv", ".local"})
 _MUTATING_EVAL_VERBS = frozenset({"rm", "unlink", "shred", "mv", "cp", "tee", "touch", "truncate", "dd", "patch", "install", "ln", "chmod", "chown", "chgrp", "mkdir", "rmdir", "rsync", "split", "csplit", "link", "mktemp", "mkfifo", "mknod", "wget", "dos2unix", "unix2dos", "fallocate", "sponge", "tar", "unzip", "xargs"})
 _INTERPRETER_EVAL_RE = re.compile(r"^(?:[gmn]?awk|sed|(?:perl|node|ruby|php|lua)(?:\d+(?:\.\d+)*)?)$")
+_UNQUOTED_REDIR_OUT_RE = re.compile(r"(?:^|[^<])(?:[0-9]*>(?!&\d|\s*/dev/null(?=$|[\s;|&)]))|&>|>>|>\|)")
+_TEST_FILE_UNARY_OPS = frozenset({"-e", "-d", "-f", "-L", "-h", "-s", "-r", "-w", "-x"})
+_TRIVIAL_DU_FLAGS = frozenset({"--help", "--version", "-V"})
 
 
 def _read_quoted_span(text: str, i: int) -> Tuple[str, int, bool]:
@@ -961,6 +964,75 @@ def _extract_inline_sh(verb: str, arg_tokens: List[str]) -> Optional[str]:
     return None
 
 
+def _is_verified_pure_rm(parsed: ParsedCommand, wts: List[str], has_unv: bool) -> bool:
+    """Return True iff parsed represents pure canonical `rm` subcommands with targets and no hazards or output redirs."""
+    if (
+        has_unv or not wts or parsed is None or not parsed.subcmds or parsed.has_subshell or parsed.has_cmd_subst
+        or parsed.has_heredoc_subst or parsed.has_ansi_c or parsed.has_nul_surr or parsed.has_unclosed
+        or parsed.has_named_fd or parsed.has_or or parsed.redir_targets or bool(_UNQUOTED_REDIR_OUT_RE.search(parsed.unquoted))
+    ):
+        return False
+    return all(
+        s.verb == "rm" and _is_canonical_cmd_path(s.verb, s.raw_verb) and not s.has_in_redir and not s.unwrap_unv
+        and not s.opaque and not s.redir_targets and not s.has_named_fd and not s.subshell_opens and not s.subshell_closes
+        for s in parsed.subcmds
+    )
+
+
+def _is_deletion_only_eval_subcmd(sub: Optional[ParsedSubcmd]) -> bool:
+    """Return True if sub is a canonical deletion/inventory assertion (`test ! -e ...`, `[ ! -e ... ]`, `git status ...`, `du ...`)."""
+    if (
+        sub is None or sub.unwrap_unv or sub.opaque or sub.has_in_redir or sub.redir_targets or sub.has_named_fd
+        or sub.subshell_opens or sub.subshell_closes or not sub.verb or not _is_canonical_cmd_path(sub.verb, sub.raw_verb)
+    ):
+        return False
+    if sub.verb in {"test", "["}:
+        args = list(sub.args)
+        if sub.verb == "[":
+            if len(args) < 4 or args[-1] != "]":
+                return False
+            args = args[:-1]
+        if any(a in {"--help", "--version"} for a in args):
+            return False
+        idx = 0
+        while idx + 2 < len(args) and args[idx] == "!" and args[idx + 1] in _TEST_FILE_UNARY_OPS and bool(args[idx + 2]):
+            idx += 3
+            if idx == len(args):
+                return True
+            if args[idx] != "-a":
+                return False
+            idx += 1
+        return False
+    if sub.verb == "git":
+        gp = _parse_git_subcmd_tokens(sub.raw, allow_config_flags=False, parsed_sub=sub)
+        return gp is not None and gp[0] == "status" and _is_safe_git_inspection_command(sub.raw, parsed_sub=sub) and not TRIVIAL_TEST_FLAG_RE.search(sub.stripped_env)
+    if sub.verb == "du":
+        return not any(t in _TRIVIAL_DU_FLAGS or t.startswith(("--help=", "--version=")) for t in sub.args)
+    return False
+
+
+def _is_deletion_only_eval_command(cmd: str) -> bool:
+    """Return True if cmd consists solely of non-trivial deletion/inventory assertions (or &&-chains thereof)."""
+    if not cmd or not cmd.strip():
+        return False
+    p = parse_shell_command(cmd)
+    if p.has_or or p.has_masking or not p.subcmds or _is_unsafe_eval_command(cmd, parsed=p):
+        return False
+    if any(s.next_delim != "&&" for s in p.subcmds[:-1]) or p.subcmds[-1].next_delim is not None:
+        return False
+    saw_assertion = False
+    for s in p.subcmds:
+        if s.verb == "cd":
+            _, is_cd, cd_unv = _advance_effective_cwd(s.stripped_env, str(PROJECT_ROOT), parsed_sub=(s if not s.env_assigns else None))
+            if not is_cd or cd_unv:
+                return False
+            continue
+        if not _is_deletion_only_eval_subcmd(s):
+            return False
+        saw_assertion = True
+    return saw_assertion
+
+
 def _is_trivial_eval_subcmd(subcmd: str, *, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     if (sub := _first_subcmd(subcmd, parsed_sub)) is None: return True
     verb, args_t, stripped = sub.verb, list(sub.args), sub.stripped_env
@@ -968,6 +1040,7 @@ def _is_trivial_eval_subcmd(subcmd: str, *, parsed_sub: Optional[ParsedSubcmd] =
     from guard.ast_guard import _is_test_command
     if (TEST_CMD_START_RE.match(stripped) and not _is_test_command(stripped, parsed_sub=(sub if not sub.env_assigns else None))) or (_PY_VERB_RE.match(verb) and _parse_python_cli(args_t)[1] == "c"): return True
     if verb in (_SHELL_WRAPPER_VERBS - {"source", "."}) and (inner_sh := _extract_inline_sh(verb, args_t)): return _is_trivial_eval_command(inner_sh)
+    if _is_deletion_only_eval_subcmd(sub): return False
     return bool(TRIVIAL_TEST_FLAG_RE.search(stripped))
 
 
@@ -989,24 +1062,50 @@ _UNSAFE_EVAL_FLAG_OPTS: Dict[str, Tuple[frozenset[str], str]] = {
 
 def _is_unsafe_eval_command(cmd_str: str, *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     if parsed_sub is not None:
-        if parsed_sub.redir_targets or parsed_sub.has_named_fd or parsed_sub.subshell_opens or parsed_sub.subshell_closes: return True
+        if parsed_sub.redir_targets or parsed_sub.has_named_fd or parsed_sub.subshell_opens or parsed_sub.subshell_closes or bool(_UNQUOTED_REDIR_OUT_RE.search(parsed_sub.unquoted)): return True
         subs: Tuple[ParsedSubcmd, ...] = (parsed_sub,)
     else:
         if not cmd_str: return False
         p = parsed if parsed is not None else parse_shell_command(cmd_str)
-        if p.has_nul_surr or p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_named_fd or p.redir_targets: return True
+        if p.has_nul_surr or p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_named_fd or p.redir_targets or bool(_UNQUOTED_REDIR_OUT_RE.search(p.unquoted)): return True
         subs = p.subcmds
     for s in subs:
         if s.unwrap_unv or s.opaque: return True
         args_t = list(s.args)
         if s.verb and (
             s.verb in (_SHELL_WRAPPER_VERBS | _UNVERIFIABLE_WRAPPERS | _OPAQUE_EXEC_VERBS | _MUTATING_EVAL_VERBS | {"pushd", "popd"}) or _INTERPRETER_EVAL_RE.match(s.verb)
-            or (s.verb in (SAFE_READONLY_SHELL_VERBS | set(_UNSAFE_EVAL_FLAG_OPTS) | {"git"}) and not _is_canonical_cmd_path(s.verb, s.raw_verb))
+            or (s.verb in (SAFE_READONLY_SHELL_VERBS | set(_UNSAFE_EVAL_FLAG_OPTS) | {"git", "test", "["}) and not _is_canonical_cmd_path(s.verb, s.raw_verb))
             or (s.verb == "git" and not _is_safe_git_inspection_command(s.raw, parsed_sub=s))
             or (_PY_VERB_RE.match(s.verb) and (not _is_canonical_cmd_path(s.verb, s.raw_verb) or s.has_in_redir or not (py := _parse_python_cli(args_t))[0] or py[1] == "c"))
             or ((spec := _UNSAFE_EVAL_FLAG_OPTS.get(s.verb)) and (walk_cli_flags(args_t, FlagSpec(bad_opts=spec[0], bad_short_chars=spec[1], stop_at_dd=False, gnu_abbrev=True)).bad_hit or (s.verb == "find" and any(t.startswith("-fprint") for t in args_t))))
         ): return True
     return False
+
+
+def _match_declared_eval_sub_pair(s: ParsedSubcmd, d_sub: ParsedSubcmd, *, is_last: bool, check_next: bool) -> bool:
+    """Return True if parsed subcommand s safely matches declared subcommand d_sub."""
+    if any(_is_dangerous_env_assignment(f"{k}{'+=' if is_app else '='}{v}") for k, is_app, v in s.env_assigns):
+        return False
+    stripped, decl_s = s.stripped_env, d_sub.stripped_env
+    if not stripped or not decl_s:
+        return False
+    if is_last:
+        if stripped != decl_s and not stripped.startswith(decl_s + " "):
+            return False
+        extra = stripped[len(decl_s) :]
+    elif stripped != decl_s:
+        return False
+    else:
+        extra = ""
+    sub_for_stripped = s if not s.env_assigns else _first_subcmd(stripped, None)
+    if _is_trivial_eval_subcmd(stripped, parsed_sub=sub_for_stripped):
+        return False
+    is_del = _is_deletion_only_eval_subcmd(sub_for_stripped)
+    if extra and not is_del and TRIVIAL_TEST_FLAG_RE.search(extra):
+        return False
+    if extra and is_del and any(f in extra.split() for f in ("--help", "--version", "-V")):
+        return False
+    return not (check_next and is_last and s.next_delim in ("|", "|&", ";", "\n", "||", "&"))
 
 
 def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str, Any], *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
@@ -1022,7 +1121,7 @@ def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str
     cid, raw_subs = str(payload.get("conversationId") or "").strip().lower(), state.get("subagents")
     sub_entry = raw_subs.get(cid) if isinstance(raw_subs, dict) else None
     declared = [
-        d for raw_d in (
+        (d, parse_shell_command(d).subcmds) for raw_d in (
             sub_entry.get("eval_cmd") if isinstance(sub_entry, dict) else None,
             (state.get("self_subagent_meta") or {}).get("eval_cmd") if isinstance(state.get("self_subagent_meta"), dict) else None,
             state.get("active_eval_cmd"), *(c.get("eval_cmd") for c in (state.get("cohorts") or {}).values() if isinstance(c, dict)),
@@ -1030,19 +1129,33 @@ def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str
         if d and not _is_trivial_eval_command(d) and not _is_unsafe_eval_command(d)
     ]
     if not declared: return False
-    matched_eval, cur_eval_dir = False, str(PROJECT_ROOT.resolve())
-    for s in subs:
+    matched_eval, cur_eval_dir, idx = False, str(PROJECT_ROOT.resolve()), 0
+    while idx < len(subs):
+        s = subs[idx]
         if any(_is_dangerous_env_assignment(f"{k}{'+=' if is_app else '='}{v}") for k, is_app, v in s.env_assigns): return False
-        if not (stripped := s.stripped_env): continue
-        sub_for_stripped = s if not s.env_assigns else None
-        if (matched_decl := next((d for d in declared if stripped == d or stripped.startswith(d + " ")), None)) is not None:
-            if _is_trivial_eval_subcmd(stripped, parsed_sub=sub_for_stripped) or TRIVIAL_TEST_FLAG_RE.search(stripped[len(matched_decl) :]) or (check_next and s.next_delim in ("|", "|&", ";", "\n", "||", "&")):
-                return False
-            matched_eval = True
+        if not (stripped := s.stripped_env):
+            idx += 1
             continue
+        matched_len = 0
+        for _, d_subs in declared:
+            n_d = len(d_subs)
+            if not n_d or idx + n_d > len(subs):
+                continue
+            chunk = subs[idx : idx + n_d]
+            if n_d > 1 and (any(ds.next_delim != "&&" for ds in d_subs[:-1]) or any(cs.next_delim != "&&" for cs in chunk[:-1])):
+                continue
+            if all(_match_declared_eval_sub_pair(cs, ds, is_last=(j == n_d - 1), check_next=check_next) for j, (cs, ds) in enumerate(zip(chunk, d_subs))):
+                matched_len = n_d
+                break
+        if matched_len:
+            matched_eval = True
+            idx += matched_len
+            continue
+        sub_for_stripped = s if not s.env_assigns else None
         next_dir, is_cd, cd_unv = _advance_effective_cwd(stripped, cur_eval_dir, parsed_sub=sub_for_stripped)
-        if is_cd and not cd_unv and ((nd := Path(next_dir).resolve()) == (pr := PROJECT_ROOT.resolve()) or pr in nd.parents) and not _is_staging_or_tmp_path(str(nd), {}):
+        if is_cd and not cd_unv and ((nd := Path(next_dir).resolve()) == (pr := PROJECT_ROOT.resolve()) or pr in nd.parents) and not _is_staging_or_tmp_path(str(nd), {}) and not _is_guard_plugin_cwd(str(nd)):
             cur_eval_dir = str(nd)
+            idx += 1
             continue
         return False
     return matched_eval

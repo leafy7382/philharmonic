@@ -7,8 +7,9 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from guard.constants import (
-    ALLOWED_FILES_HEADER_RE, DIR_LIST_TOOLS, MUTATION_TOOLS, PATH_ARG_KEYS,
-    PROJECT_ROOT, READ_TOOLS, SCRIPT_DIR, SEARCH_TOOLS,
+    ALLOWED_FILES_HEADER_RE, DIR_LIST_TOOLS, MUTATION_TOOLS, NON_CODE_CLEANUP_DIRS,
+    NON_CODE_CLEANUP_SUFFIXES, PATH_ARG_KEYS, PLUGIN_CACHE_RM_DIRS, PROJECT_ROOT,
+    READ_TOOLS, SCRIPT_DIR, SEARCH_TOOLS, SOURCE_CODE_EXTENSIONS,
 )
 from guard.identity import _is_known_subagent, _normalize_subagent_meta, _read_sibling_snapshot, _resolved_workspace_paths, _workspaces_compatible
 from guard.state_store import _save_state
@@ -113,6 +114,124 @@ def _is_target_in_allowed_files(target: str, allowed_files: List[str], workspace
         if any(target_path == ep or ep in target_path.parents or (is_glob and _safe_fnmatchcase(str(target_path), str(ep))) for ep in entry_paths):
             return True
     return False
+
+
+def _matches_exact_non_glob_allowed_file(
+    target: str, cwd: str, allowed_files: List[str], workspace_paths: Optional[List[str]] = None, *, allow_dir: bool = False,
+) -> bool:
+    """Return True if target has an exact non-glob match in allowed_files."""
+    if not target or not allowed_files or _has_nul_or_surr(target) or _has_shell_path_expansion(target):
+        return False
+    clean_target = target.rstrip("/\\") or target
+    try:
+        base = Path(os.path.expanduser(cwd)) if cwd else PROJECT_ROOT
+        if not base.is_absolute():
+            base = PROJECT_ROOT / base
+        raw_gt = Path(os.path.expanduser(clean_target))
+        resolved_gt = (raw_gt if raw_gt.is_absolute() else (base / raw_gt)).resolve()
+        if not allow_dir and resolved_gt.is_dir():
+            return False
+        search_roots = [PROJECT_ROOT, *_resolved_workspace_paths(workspace_paths)]
+        for raw_entry in allowed_files:
+            entry = str(raw_entry).strip().strip("`'\"")
+            if not entry or entry.upper() == "NONE" or any(ch in entry for ch in "*?[") or _has_shell_path_expansion(entry):
+                continue
+            clean_entry = entry.rstrip("/\\") or entry
+            try:
+                raw_ep = Path(os.path.expanduser(clean_entry))
+                entry_paths = [raw_ep.resolve()] if raw_ep.is_absolute() else [(rt / raw_ep).resolve() for rt in search_roots]
+            except (OSError, ValueError):
+                continue
+            if any(ep == resolved_gt and (allow_dir or not ep.is_dir()) for ep in entry_paths):
+                return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _is_non_code_cleanup_target(target: str) -> bool:
+    """Return True if target is a known non-code artifact/cache/doc cleanup path (excluding target/build/backup)."""
+    if not target or _has_nul_or_surr(target) or _has_shell_path_expansion(target):
+        return False
+    stripped = target.rstrip("/\\")
+    if not stripped:
+        return False
+    norm = os.path.normpath(stripped)
+    if norm in {"", ".", ".."}:
+        return False
+    base = os.path.basename(norm)
+    if not base or base in {".", ".."}:
+        return False
+    return base in NON_CODE_CLEANUP_DIRS or base.lower().endswith(tuple(NON_CODE_CLEANUP_SUFFIXES))
+
+
+def _rm_target_touches_source_code(target: str, cwd: str) -> bool:
+    """Return True if target has a source-code suffix or is a non-symlink directory containing source files."""
+    if not target or _has_nul_or_surr(target) or _has_shell_path_expansion(target):
+        return True
+    stripped = target.rstrip("/\\") or target
+    if Path(os.path.normpath(stripped)).suffix.lower() in SOURCE_CODE_EXTENSIONS:
+        return True
+    try:
+        base = Path(os.path.expanduser(cwd)) if cwd else PROJECT_ROOT
+        if not base.is_absolute():
+            base = PROJECT_ROOT / base
+        raw_t = Path(os.path.expanduser(stripped))
+        joined = os.path.normpath(str(raw_t if raw_t.is_absolute() else (base / raw_t)))
+        if not os.path.islink(joined) and os.path.isdir(joined):
+            seen = 0
+            for _, dirnames, filenames in os.walk(joined, followlinks=False):
+                for fn in filenames:
+                    seen += 1
+                    if Path(fn).suffix.lower() in SOURCE_CODE_EXTENSIONS:
+                        return True
+                    if seen >= 500:
+                        return False
+                seen += len(dirnames)
+                if seen >= 500:
+                    return False
+    except (OSError, ValueError):
+        return False
+    return False
+
+
+def _is_safe_plugin_cache_rm_target(target: str, cwd: str, payload: Dict[str, Any]) -> bool:
+    """Return True iff target is a non-symlink __pycache__/.pytest_cache strictly inside guard plugin roots."""
+    if not target or _has_nul_or_surr(target) or _has_shell_path_expansion(target):
+        return False
+    stripped = target.rstrip("/\\")
+    if not stripped:
+        return False
+    norm_rel = os.path.normpath(stripped)
+    if norm_rel in {"", ".", ".."} or os.path.basename(norm_rel) not in PLUGIN_CACHE_RM_DIRS:
+        return False
+    try:
+        base = Path(os.path.expanduser(cwd)) if cwd else PROJECT_ROOT
+        if not base.is_absolute():
+            base = PROJECT_ROOT / base
+        raw_t = Path(os.path.expanduser(stripped))
+        raw_path = os.path.normpath(str(raw_t if raw_t.is_absolute() else (base / raw_t)))
+        if os.path.islink(raw_path):
+            return False
+        r = _guard_roots(payload)
+        plugin_roots = tuple(dict.fromkeys((r["plugin_dir"], r["script_plugin_dir"])))
+        cur = Path(raw_path)
+        while cur != cur.parent:
+            cur_real = Path(os.path.realpath(str(cur)))
+            if cur_real in plugin_roots:
+                break
+            parent_real = Path(os.path.realpath(str(cur.parent)))
+            if any(rt == parent_real or rt in parent_real.parents or rt in cur.parents for rt in plugin_roots) and os.path.islink(str(cur)):
+                return False
+            cur = cur.parent
+        real_target = Path(os.path.realpath(raw_path))
+        if real_target.name not in PLUGIN_CACHE_RM_DIRS or real_target in plugin_roots or not any(rt in real_target.parents for rt in plugin_roots):
+            return False
+        if _is_guard_state_target(target, payload=payload, cwd=cwd) or _is_guard_state_target(str(real_target), payload=payload, cwd=cwd):
+            return False
+        return True
+    except (OSError, ValueError):
+        return False
 
 
 def _normalize_allowlist_entry(entry: str) -> Optional[Path]:
@@ -371,16 +490,28 @@ def _is_guard_plugin_target(target: str, cwd: Optional[str] = None) -> bool:
         return True
     try:
         r = _guard_roots()
-        resolved, norm_cand = _resolve_with_fallback(target, Path(os.path.expanduser(cwd)).resolve() if cwd else r["proj_root"])
+        base_res = Path(os.path.expanduser(cwd)).resolve() if cwd else r["proj_root"]
+        res_cand, norm_res_base = _resolve_with_fallback(target, base_res)
+        lex_proj = Path(os.path.normpath(str(PROJECT_ROOT)))
+        if cwd:
+            cwd_exp = Path(os.path.expanduser(cwd))
+            base_lex = Path(os.path.normpath(str(cwd_exp if cwd_exp.is_absolute() else (lex_proj / cwd_exp))))
+        else:
+            base_lex = lex_proj
+        res_lex_base, norm_cand = _resolve_with_fallback(target, base_lex)
     except (OSError, ValueError):
         return True
-    desc_roots = (r["plugin_dir"], r["script_dir"], r["script_plugin_dir"], r["hooks_json"])
-    exact_roots = (r["plugins_dir"], r["agents_dir"])
-    if any(resolved == rt or rt in resolved.parents for rt in desc_roots) or resolved in exact_roots:
+    lex_agents, lex_script = lex_proj / ".agents", Path(os.path.normpath(str(SCRIPT_DIR)))
+    lex_plugins = lex_agents / "plugins"
+    desc_roots = tuple(dict.fromkeys((r["plugin_dir"], r["script_dir"], r["script_plugin_dir"], lex_plugins / "philharmonic_orchestra", lex_script, lex_script.parent)))
+    file_roots = tuple(dict.fromkeys((r["hooks_json"], lex_agents / "hooks.json")))
+    exact_roots = tuple(dict.fromkeys((r["plugins_dir"], r["agents_dir"], lex_plugins, lex_agents)))
+    cands = tuple(dict.fromkeys((res_cand, norm_res_base, res_lex_base, norm_cand)))
+    if any(cand == rt or rt in cand.parents for cand in cands for rt in (*desc_roots, *file_roots)) or any(cand in exact_roots for cand in cands):
         return True
     if any(ch in str(target).replace("\\", "/") for ch in "*?["):
-        prot = (*((rt.parts, True) for rt in desc_roots[:3]), (r["hooks_json"].parts, False), *((rt.parts, False) for rt in exact_roots))
-        return any(_path_matches_protected_segments(cand.parts, pp, desc) for cand in (resolved, norm_cand) for pp, desc in prot)
+        prot = (*((rt.parts, True) for rt in desc_roots), *((rt.parts, False) for rt in (*file_roots, *exact_roots)))
+        return any(_path_matches_protected_segments(cand.parts, pp, desc) for cand in cands for pp, desc in prot)
     return False
 
 
@@ -470,6 +601,8 @@ def _target_is_ancestor_of_protected_guard(target: str, cwd: str, payload: Optio
     except (OSError, ValueError):
         return True
     protected_roots = [rt for rt in (r["agents_dir"], r["fallback_state"], r["plugin_dir"], r["hooks_json"], r["script_dir"], r["script_plugin_dir"], r["resolved_art"], r["brain_dir"]) if rt is not None]
+    if _is_safe_plugin_cache_rm_target(target, cwd, payload or {}):
+        return False
     resolved_target = _resolve_cmd_target(target, cwd)
     if _is_guard_plugin_target(target, cwd) or _is_guard_plugin_target(resolved_target, cwd) or _is_guard_state_target(target, payload=payload, cwd=cwd) or _is_guard_state_target(resolved_target, payload=payload, cwd=cwd):
         return True

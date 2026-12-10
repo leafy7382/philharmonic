@@ -5398,6 +5398,217 @@ class TestOrchestratorGuard(unittest.TestCase):
             self.assertEqual(res_st["decision"], "deny", f"Must deny {st_cmd!r}")
             self.assertIn("Direct modification of guard state files", res_st["reason"], f"Expected state msg for {st_cmd!r}")
 
+    def test_batch2_non_code_cleanup_deletion_eval_and_plugin_cache_rm(self) -> None:
+        import shutil
+        import guard.path_guards as guard_pg
+        import guard.shell_tokens as guard_tokens
+
+        root_p = self._brain_payload("batch2-root", root="batch2/brain", lastUserInput="/philharmonic batch2 tests")
+        orchestrator_guard._cli_activate(root_p)
+        self._reg_sub("implementer", "batch2-impl-unrestricted", "flash", payload=root_p)
+        self._reg_sub("scout", "batch2-scout", "flash_lite", payload=root_p)
+        self._reg_sub("research", "batch2-research", "flash", payload=root_p)
+        impl_u = dict(root_p, conversationId="batch2-impl-unrestricted", isSubagent=True)
+        scout_p = dict(root_p, conversationId="batch2-scout", isSubagent=True)
+        research_p = dict(root_p, conversationId="batch2-research", isSubagent=True)
+        valid_report = "STATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: Done.\nNOTES: Cleaned up."
+
+        # 1. Option 3A: Pure rm on non-code cleanup dirs/suffixes never marks dirty/code_dirty or blocks stop
+        for idx, ok_clean in enumerate((
+            "rm -rf __pycache__",
+            "rm -rf .pytest_cache/",
+            "rm -rf .mypy_cache",
+            "rm -rf .ruff_cache",
+            "rm -rf .wheels",
+            "rm -f debug.log",
+            "rm -f mod.pyc",
+            "rm -f mod.pyo",
+            "rm -rf pkg.egg-info/",
+            "rm -f README.md",
+            "rm -rf src/__pycache__ 2>/dev/null",
+        ), start=1):
+            self._seed_state(impl_u, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0})
+            res_pre = self._pre("run_command", {"CommandLine": ok_clean}, base=impl_u, call_id=f"b2-c-{idx}")
+            self.assertEqual(res_pre["decision"], "allow", f"Cleanup should allow: {ok_clean}")
+            rcpt = self._load_st(impl_u)["test_receipt"]
+            self.assertFalse(rcpt.get("dirty"), f"Cleanup should not mark dirty: {ok_clean}")
+            self.assertFalse(rcpt.get("code_dirty"), f"Cleanup should not mark code_dirty: {ok_clean}")
+            self.assertEqual(self._stop(valid_report, base=impl_u)["decision"], "allow")
+
+        # Compound cleanup + code mutation must still mark dirty & code_dirty
+        self._seed_state(impl_u, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0})
+        self.assertEqual(self._pre("run_command", {"CommandLine": "rm -rf __pycache__ && touch app.py"}, base=impl_u)["decision"], "allow")
+        rcpt_mix = self._load_st(impl_u)["test_receipt"]
+        self.assertTrue(rcpt_mix.get("dirty"))
+        self.assertTrue(rcpt_mix.get("code_dirty"))
+
+        # 2. Option 3B: Ambiguous dirs (target/, build/, backup/) & deletion-only EVAL_CMD distinction
+        for triv in ("ls", "cat", "pwd", "echo ok", "true", ":", "printf hi", "exit 0", "test ! -e target || true"):
+            self.assertTrue(guard_tokens._is_trivial_eval_command(triv), f"Must reject trivial eval: {triv}")
+            self.assertEqual(self._pre("exit_plan_mode", {"plan": f"EVAL_CMD: {triv}\n1. Clean"}, base=root_p)["decision"], "deny")
+
+        for del_eval in (
+            "test ! -e target",
+            "test ! -d target",
+            "test ! -f build/app.bin",
+            "[ ! -e target ]",
+            "git status",
+            "git status --short",
+            "du -sh",
+            "du -sh target",
+            "test ! -e target && git status --short",
+            "[ ! -e target ] && du -sh",
+        ):
+            self.assertFalse(guard_tokens._is_trivial_eval_command(del_eval), f"Deletion eval must not be trivial: {del_eval}")
+            self.assertFalse(guard_tokens._is_unsafe_eval_command(del_eval), f"Deletion eval must be safe: {del_eval}")
+            self.assertTrue(guard_tokens._is_deletion_only_eval_command(del_eval), f"Must detect deletion eval: {del_eval}")
+
+        ws = Path(tempfile.mkdtemp(prefix="_tmp_b2_ws_", dir=str(orchestrator_guard.PROJECT_ROOT)))
+        try:
+            (ws / "target").mkdir()
+            (ws / "target" / "artifact.o").write_text("bin", encoding="utf-8")
+            (ws / "backup").mkdir()
+            (ws / "backup" / "old.py").write_text("x = 1\n", encoding="utf-8")
+            (ws / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+            # 2a. rm -rf target/ without receipt blocks stop
+            self._seed_state(impl_u, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0}, stop_reminded_executions=[], stop_block_streaks={})
+            self.assertEqual(self._pre("run_command", {"CommandLine": "rm -rf target/", "Cwd": str(ws)}, base=impl_u)["decision"], "allow")
+            rcpt_tgt = self._load_st(impl_u)["test_receipt"]
+            self.assertTrue(rcpt_tgt.get("dirty"))
+            self.assertFalse(rcpt_tgt.get("code_dirty"))
+            self.assertEqual(self._stop(valid_report, base=impl_u, executionNum=101)["decision"], "continue")
+
+            # 2b. rm -rf target/ with declared deletion EVAL_CMD (test ! -e, [ ! -e ], git status, du -sh, &&-chain) satisfies stop
+            self._reg_sub("implementer", "batch2-impl-del", "flash", payload=root_p, allowed_files=[str(ws / "target")])
+            impl_del = self._brain_payload("batch2-impl-del", root="batch2/brain", isSubagent=True)
+            for idx, ev_cmd in enumerate(("test ! -e target", "[ ! -e target ]", "git status", "du -sh", "test ! -e target && git status --short"), start=1):
+                self.assertEqual(self._pre("exit_plan_mode", {"plan": f"EVAL_CMD: {ev_cmd}\n1. Remove target"}, base=root_p, lastUserInput="Cleanup target")["decision"], "allow")
+                self._seed_state(impl_del, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0}, active_eval_cmd=ev_cmd, stop_reminded_executions=[], stop_block_streaks={})
+                self.assertEqual(self._pre("run_command", {"CommandLine": "rm -rf target/", "Cwd": str(ws)}, base=impl_del, call_id=f"b2-del-{idx}")["decision"], "allow")
+                self.assertEqual(self._pre("run_command", {"CommandLine": ev_cmd, "Cwd": str(ws)}, base=root_p, invocationNum=20 + idx)["decision"], "allow", f"Root should allow declared eval {ev_cmd}")
+                self.assertEqual(self._pre("run_command", {"CommandLine": ev_cmd, "Cwd": str(ws)}, base=impl_del, call_id=f"b2-ev-{idx}")["decision"], "allow", f"Impl should allow declared eval {ev_cmd}")
+                self._post("run_command", {"CommandLine": ev_cmd, "Cwd": str(ws)}, output="", exit_code=0, base=impl_del, call_id=f"b2-ev-{idx}")
+                rcpt_done = self._load_st(impl_del)["test_receipt"]
+                self.assertFalse(rcpt_done.get("dirty"), f"Expected dirty cleared for {ev_cmd}")
+                self.assertFalse(rcpt_done.get("code_dirty"))
+                self.assertTrue(rcpt_done.get("verified"))
+                self.assertEqual(self._stop(valid_report, base=impl_del, executionNum=200 + idx)["decision"], "allow")
+
+            # 2c. Code edit / source rm / dir containing .py + deletion EVAL_CMD MUST still block stop!
+            for idx, (mut_tool, mut_args) in enumerate((
+                ("edit_file", {"Path": str(ws / "app.py"), "Target": "print(1)", "Replacement": "print(2)"}),
+                ("run_command", {"CommandLine": "rm app.py", "Cwd": str(ws)}),
+                ("run_command", {"CommandLine": "rm -rf backup/", "Cwd": str(ws)}),
+            ), start=1):
+                for ev_cmd in ("test ! -e target", "git status", "du -sh"):
+                    self._seed_state(impl_u, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0}, active_eval_cmd=ev_cmd, stop_reminded_executions=[], stop_block_streaks={})
+                    self.assertEqual(self._pre(mut_tool, mut_args, base=impl_u, call_id=f"b2-cd-{idx}")["decision"], "allow")
+                    self.assertTrue(self._load_st(impl_u)["test_receipt"].get("code_dirty"), f"Expected code_dirty=True for {mut_args}")
+                    self._post("run_command", {"CommandLine": ev_cmd, "Cwd": str(ws)}, output="", exit_code=0, base=impl_u, call_id=f"b2-cd-ev-{idx}")
+                    rcpt_blk = self._load_st(impl_u)["test_receipt"]
+                    self.assertTrue(rcpt_blk.get("dirty"), f"Deletion eval {ev_cmd} must NOT clear dirty when code_dirty=True")
+                    self.assertFalse(rcpt_blk.get("verified"))
+                    self.assertEqual(self._stop(valid_report, base=impl_u, executionNum=300 + idx)["decision"], "continue")
+            # Passing unit test clears code_dirty + dirty
+            self._post("run_command", {"CommandLine": "pytest -q", "Cwd": str(ws)}, output="1 passed", exit_code=0, base=impl_u, call_id="b2-pytest")
+            self.assertFalse(self._load_st(impl_u)["test_receipt"].get("dirty"))
+            self.assertFalse(self._load_st(impl_u)["test_receipt"].get("code_dirty"))
+            self.assertTrue(self._load_st(impl_u)["test_receipt"].get("verified"))
+            self.assertEqual(self._stop(valid_report, base=impl_u, executionNum=399)["decision"], "allow")
+
+            # Legacy seeded state without code_dirty key remains code-dirty
+            self._seed_state(root_p, test_receipt={"dirty": True, "verified": False}, active_eval_cmd="test ! -e target", stop_reminded_executions=[], stop_block_streaks={})
+            self._post("run_command", {"CommandLine": "test ! -e target", "Cwd": str(ws)}, output="", exit_code=0, base=root_p, call_id="b2-legacy")
+            self.assertTrue(self._load_st(root_p)["test_receipt"].get("dirty"))
+            self.assertEqual(self._stop(base=root_p, executionNum=401)["decision"], "continue")
+
+            # Parent code_dirty=True must NOT be cleared by child deletion-only eval propagation
+            self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False}, active_eval_cmd="test ! -e target")
+            self._seed_state(impl_del, test_receipt={"dirty": True, "code_dirty": False, "verified": False}, active_eval_cmd="test ! -e target")
+            self._post("run_command", {"CommandLine": "test ! -e target", "Cwd": str(ws)}, output="", exit_code=0, base=impl_del, call_id="b2-prop-del")
+            self.assertFalse(self._load_st(impl_del)["test_receipt"].get("dirty"))
+            self.assertTrue(self._load_st(root_p)["test_receipt"].get("dirty"))
+            self.assertTrue(self._load_st(root_p)["test_receipt"].get("code_dirty"))
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+
+        # 3. Option 4A: Narrow implementer-only exact-ALLOWED_FILES plugin __pycache__/.pytest_cache rm exemption
+        plugin_root = orchestrator_guard.PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra"
+        plugin_pycache = ".agents/plugins/philharmonic_orchestra/scripts/__pycache__"
+        plugin_pytest_cache = ".agents/plugins/philharmonic_orchestra/.pytest_cache"
+        self._reg_sub("implementer", "batch2-impl-pcache", "flash", payload=root_p, allowed_files=[plugin_pycache, plugin_pytest_cache])
+        self._reg_sub("implementer", "batch2-impl-glob", "flash", payload=root_p, allowed_files=[".agents/plugins/philharmonic_orchestra/scripts/*"])
+        self._reg_sub("implementer", "batch2-impl-parent", "flash", payload=root_p, allowed_files=[".agents/plugins/philharmonic_orchestra/scripts"])
+        impl_pc = dict(root_p, conversationId="batch2-impl-pcache", isSubagent=True)
+        impl_glob = dict(root_p, conversationId="batch2-impl-glob", isSubagent=True)
+        impl_par = dict(root_p, conversationId="batch2-impl-parent", isSubagent=True)
+
+        # Allowed: exact implementer pure rm on __pycache__ / .pytest_cache without dirtying receipt
+        for ok_pc in (f"rm -rf {plugin_pycache}", f"rm -rf {plugin_pycache}/", f"rm -rf {plugin_pytest_cache}"):
+            self._seed_state(impl_pc, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0})
+            res_ok = self._pre("run_command", {"CommandLine": ok_pc}, base=impl_pc)
+            self.assertEqual(res_ok["decision"], "allow", f"Expected allow for {ok_pc}: {res_ok}")
+            self.assertFalse(self._load_st(impl_pc)["test_receipt"].get("dirty"))
+
+        # Denied: Root, readonly, scratch, missing/glob/parent ALLOWED_FILES, mixed targets, redirs, writes/cp/mv/touch
+        for who_name, who_p in (("root", root_p), ("scout", scout_p), ("research", research_p), ("impl_no_af", impl_u), ("impl_glob", impl_glob), ("impl_parent", impl_par)):
+            res_d = self._pre("run_command", {"CommandLine": f"rm -rf {plugin_pycache}"}, base=who_p)
+            self.assertEqual(res_d["decision"], "deny", f"{who_name} must be denied plugin cache rm")
+
+        for bad_pc in (
+            f"rm -rf {plugin_pycache} .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py",
+            f"rm -rf {plugin_pycache} > /tmp/out.txt",
+            f"rm -rf {plugin_pycache} && touch {plugin_pycache}/x.pyc",
+            f"touch {plugin_pycache}/x.pyc",
+            f"cp README.md {plugin_pycache}/x.pyc",
+            f"mv README.md {plugin_pycache}/x.pyc",
+            f"echo x > {plugin_pycache}/x.pyc",
+        ):
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_pc}, base=impl_pc)["decision"], "deny", f"Must deny {bad_pc}")
+
+        self.assertEqual(self._pre("write_file", {"Path": f"{plugin_pycache}/x.pyc", "Content": "x"}, base=impl_pc)["decision"], "deny")
+        self.assertEqual(self._pre("write_file", {"Path": plugin_pycache, "Content": "x"}, base=impl_pc)["decision"], "deny")
+
+        # Symlink defenses on live plugin dir (with guaranteed cleanup)
+        outside_tmp = Path(tempfile.mkdtemp(prefix="_tmp_b2_out_"))
+        direct_link = plugin_root / "scripts" / "_tmp_b2_direct_link"
+        direct_pycache = direct_link / "__pycache__"
+        interm_link = plugin_root / "scripts" / "_tmp_b2_interm"
+        guard_link = plugin_root / "scripts" / "_tmp_b2_guard_link"
+        direct_py_link = plugin_root / "scripts" / "_tmp_b2_dir_for_link"
+        try:
+            direct_py_link.mkdir(exist_ok=True)
+            sym_direct_cache = direct_py_link / "__pycache__"
+            sym_direct_cache.symlink_to(outside_tmp)
+            interm_link.symlink_to(outside_tmp)
+            guard_link.symlink_to(plugin_root / "scripts" / "guard")
+            sym_guard_cache = direct_py_link / ".pytest_cache"
+            sym_guard_cache.symlink_to(plugin_root / "scripts" / "guard")
+
+            into_plugin_link = outside_tmp / "into_plugin_guard"
+            into_plugin_link.symlink_to(plugin_root / "scripts" / "guard")
+            symlink_targets = [
+                str(sym_direct_cache),
+                str(interm_link / "__pycache__"),
+                str(guard_link / "__pycache__"),
+                str(sym_guard_cache),
+                str(into_plugin_link),
+            ]
+            self.assertTrue(guard_pg._is_guard_plugin_target("__pycache__", cwd=str(interm_link)))
+            self._reg_sub("implementer", "batch2-impl-sym", "flash", payload=root_p, allowed_files=symlink_targets)
+            impl_sym = dict(root_p, conversationId="batch2-impl-sym", isSubagent=True)
+            for sym_t in symlink_targets:
+                self.assertTrue(guard_pg._is_guard_plugin_target(sym_t, str(orchestrator_guard.PROJECT_ROOT)), f"Symlink target must classify as plugin target: {sym_t}")
+                self.assertFalse(guard_pg._is_safe_plugin_cache_rm_target(sym_t, str(orchestrator_guard.PROJECT_ROOT), impl_sym), f"Symlink target must fail safety check: {sym_t}")
+                self.assertEqual(self._pre("run_command", {"CommandLine": f"rm -rf {sym_t}"}, base=impl_sym)["decision"], "deny", f"Symlink rm must be denied: {sym_t}")
+        finally:
+            for p_rm in (interm_link, guard_link, direct_link):
+                if p_rm.is_symlink():
+                    p_rm.unlink()
+            shutil.rmtree(direct_py_link, ignore_errors=True)
+            shutil.rmtree(outside_tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

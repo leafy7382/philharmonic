@@ -102,6 +102,15 @@ TEST_CMD_START_RE = re.compile(
     r"(?:pytest|unittest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|go\s+test|jest|vitest|tox|nox)\b"
 )
 DOC_EXTENSIONS = {".md", ".txt", ".rst", ".adoc"}
+NON_CODE_CLEANUP_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".wheels"})
+NON_CODE_CLEANUP_SUFFIXES = frozenset({".egg-info", ".log", ".pyc", ".pyo"}) | DOC_EXTENSIONS
+PLUGIN_CACHE_RM_DIRS = frozenset({"__pycache__", ".pytest_cache"})
+SOURCE_CODE_EXTENSIONS = frozenset({
+    ".py", ".pyi", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".go", ".rs",
+    ".java", ".kt", ".kts", ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".rb",
+    ".php", ".swift", ".scala", ".cs", ".sh", ".bash", ".zsh", ".lua", ".sql",
+    ".vue", ".svelte",
+})
 TEST_FILE_RE = re.compile(
     r"(^|/)(tests?|__tests__)/|(^|/)(test_[^/]+\.py|[^/]+_test\.(py|go|rs)|[^/]+\.(test|spec)\.[jt]sx?)$",
     re.I,

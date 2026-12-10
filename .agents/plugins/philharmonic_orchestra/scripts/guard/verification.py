@@ -474,6 +474,8 @@ def _propagate_receipt_to_parent_brain(
     last_test_cmd: Optional[str] = None,
     *,
     bump_epoch: bool = True,
+    code_dirty: Optional[bool] = None,
+    is_deletion_eval: bool = False,
 ) -> None:
     """Propagate subagent workspace code mutation / test verification receipts to parent brain state."""
     resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
@@ -494,7 +496,12 @@ def _propagate_receipt_to_parent_brain(
                 dir_name = sibling_state_path.parent.name.lower()
                 if (bool(cid and cid in sib_subagents) or bool(parent_cid and (root_cid == parent_cid or dir_name == parent_cid))) and _workspaces_compatible(payload, sib_data):
                     parent_receipt = _get_test_receipt(sib_data)
+                    parent_prev_code = bool(parent_receipt.get("code_dirty", parent_receipt.get("dirty", False)))
+                    if verified and is_deletion_eval and parent_prev_code:
+                        continue
+                    eff_code_dirty = bool(dirty) if code_dirty is None else bool(code_dirty)
                     parent_receipt["dirty"] = False if verified else (bool(parent_receipt.get("dirty", False)) or bool(dirty))
+                    parent_receipt["code_dirty"] = False if verified else (parent_prev_code or eff_code_dirty)
                     parent_receipt["verified"] = verified
                     if dirty and bump_epoch:
                         parent_receipt["mutation_epoch"] = parent_receipt.get("mutation_epoch", 0) + 1
@@ -706,7 +713,11 @@ def _handle_post_tool_error(
     if is_verification_cmd:
         receipt["verified"], receipt["last_test_cmd"] = False, cmd
         if not _is_root_orchestrator(payload, state) and caller_mode != "best_of_n":
-            deferred_propagations.append({"dirty": bool(receipt.get("dirty", False)), "verified": False, "last_test_cmd": cmd, "bump_epoch": False})
+            deferred_propagations.append({
+                "dirty": bool(receipt.get("dirty", False)),
+                "code_dirty": bool(receipt.get("code_dirty", receipt.get("dirty", False))),
+                "verified": False, "last_test_cmd": cmd, "bump_epoch": False,
+            })
 
 
 def _handle_post_tool_success(
@@ -714,6 +725,7 @@ def _handle_post_tool_success(
     tool_name: str, args: Dict[str, Any], call_id: str, cmd: str, cmd_parsed: Any, output_text: str,
     is_verification_cmd: bool, caller_mode: Optional[str], swarm_action: str,
     deferred_propagations: List[Dict[str, Any]],
+    is_deletion_eval_cmd: bool = False,
 ) -> None:
     """Update cohort status, circuit breaker, subagent status, and verified receipt on success."""
     if swarm_action == "add" and isinstance(sw := state.get("swarm_workers"), dict):
@@ -753,10 +765,14 @@ def _handle_post_tool_success(
         tool_name == "invoke_subagent" and not subagent_non_final and not is_async_spawn_ack
         and not cohort_cands and any(t not in READONLY_NON_VERIFICATION_TYPES for t in invoked_types)
     )
-    if is_verification_cmd or (is_verification_subagent and receipt.get("dirty")):
-        receipt["dirty"], receipt["verified"], receipt["last_test_cmd"] = False, True, (cmd or "invoke_subagent")
+    is_code_dirty = bool(receipt.get("code_dirty", receipt.get("dirty", False)))
+    if (is_verification_cmd and not (is_deletion_eval_cmd and is_code_dirty)) or (is_verification_subagent and receipt.get("dirty")):
+        receipt["dirty"], receipt["code_dirty"], receipt["verified"], receipt["last_test_cmd"] = False, False, True, (cmd or "invoke_subagent")
         if is_verification_cmd and not _is_root_orchestrator(payload, state) and caller_mode != "best_of_n":
-            deferred_propagations.append({"dirty": False, "verified": True, "last_test_cmd": cmd})
+            deferred_propagations.append({
+                "dirty": False, "code_dirty": False, "verified": True,
+                "last_test_cmd": cmd, "is_deletion_eval": is_deletion_eval_cmd,
+            })
 
 
 def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -786,13 +802,17 @@ def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
             cmd_cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else str(PROJECT_ROOT)
             cmd_parsed = None
             is_verification_cmd = False
+            is_deletion_eval_cmd = False
             if tool_name == "run_command":
                 from guard.shell_tokens import parse_shell_command
                 cmd_parsed = parse_shell_command(cmd)
                 if not _has_unsafe_test_cwd(cmd, cmd_cwd, payload, parsed=cmd_parsed):
                     from guard.ast_guard import _is_test_command
-                    from guard.shell_tokens import _is_declared_eval_command
-                    is_verification_cmd = _is_test_command(cmd, cur_dir=cmd_cwd, payload=payload, parsed=cmd_parsed) or _is_declared_eval_command(cmd, state, payload, parsed=cmd_parsed)
+                    from guard.shell_tokens import _is_declared_eval_command, _is_deletion_only_eval_command
+                    is_test_cmd = _is_test_command(cmd, cur_dir=cmd_cwd, payload=payload, parsed=cmd_parsed)
+                    is_declared_eval = _is_declared_eval_command(cmd, state, payload, parsed=cmd_parsed)
+                    is_verification_cmd = is_test_cmd or is_declared_eval
+                    is_deletion_eval_cmd = (not is_test_cmd) and is_declared_eval and _is_deletion_only_eval_command(cmd)
             raw_out = payload.get("toolOutput") or payload.get("output") or payload.get("result") or tool_call.get("result") or tool_call.get("output") or ""
             output_text = json.dumps(raw_out) if isinstance(raw_out, (dict, list)) else str(raw_out)
             error_text = _extract_tool_error(payload, tool_call, tool_name, output_text)
@@ -809,6 +829,7 @@ def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
                 _handle_post_tool_success(
                     payload, state, cb, receipt, tool_name, args, call_id, cmd, cmd_parsed, output_text,
                     is_verification_cmd, caller_mode, swarm_action, deferred_propagations,
+                    is_deletion_eval_cmd=is_deletion_eval_cmd,
                 )
         _save_state(payload, state)
 
