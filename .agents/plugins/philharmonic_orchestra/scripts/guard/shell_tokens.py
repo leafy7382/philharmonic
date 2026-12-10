@@ -21,6 +21,7 @@ _DANGEROUS_ENV_PREFIXES = ("LD_", "DYLD_", "GIT_TRACE", "LUA_INIT", "NPM_CONFIG_
 _SAFE_GIT_EDITOR_VALS = frozenset({"", "true", "/bin/true", "/usr/bin/true", ":", "false", "/bin/false"})
 _SAFE_PAGER_VALS = frozenset({"", "cat", "/bin/cat", "/usr/bin/cat", "true", "/bin/true", "/usr/bin/true", ":"})
 _TOKEN_REDIR_OP_RE = re.compile(r"(?:&>>|&>|>>|>\||>&|<<<|<<-|<<|<>|<&|<(?!\()|>(?!\())")
+_NAMED_FD_PREFIX_RE = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]\s]+\])?\}")
 _SHELL_MASKING_TAIL_RE = re.compile(r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*\+?=\S+\s+)*(?:(?:(?:/(?:usr/)?bin/)?(?:true|echo|printf|cat|pwd|ls|sleep)|exit(?:\s+0)?)\b|:(?=$|\s))", re.I)
 _LEADING_GROUPING_WORDS = frozenset({"(", "{", "!", "if", "while", "until", "then", "do", "else", "elif", "coproc"})
 _TRAILING_GROUPING_TOKENS = frozenset({")", "}"})
@@ -184,8 +185,9 @@ def _split_shell_tokens_raw_with_meta(text: str, *, _preprocessed: bool = False)
             tokens.append((ch, False, True))
         elif ((ch in (">", "<") and not (i + 1 < n and text[i + 1] == "(")) or (ch == "&" and i + 1 < n and text[i + 1] == ">")) and (m_op := _TOKEN_REDIR_OP_RE.match(text, i)):
             op = m_op.group(0)
-            if has_token and not saw_quote and current and "".join(current).isdigit() and not op.startswith("&"):
-                op, current, has_token, saw_quote = "".join(current) + op, [], False, False
+            prefix = "".join(current) if (has_token and not saw_quote and current) else ""
+            if prefix and not op.startswith("&") and (prefix.isdigit() or _NAMED_FD_PREFIX_RE.fullmatch(prefix)):
+                op, current, has_token, saw_quote = prefix + op, [], False, False
             else:
                 _flush()
             tokens.append((op, True, True)); i = m_op.end(); continue
@@ -378,7 +380,9 @@ def _unwrap_shell_command_tokens_with_raw(
             while rem and flags[0] and rem[0] in _LEADING_GROUPING_WORDS: _pop()
             while rem and flags[-1] and (rem[-1] in _TRAILING_GROUPING_TOKENS or (len(rem) == 1 and rem[-1] in _STANDALONE_END_WORDS)): _pop(False)
             continue
-        while rem and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*\+?=", rem[0]): unv = unv or _is_dangerous_env_assignment(_pop())
+        while rem and re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*\+?=", rem[0]):
+            if _is_dangerous_env_assignment(_pop()):
+                unv = True
         if not rem or (flags[0] and rem[0] in _LEADING_GROUPING_WORDS): continue
         head = Path(rem[0]).name.lower()
         if head in _UNVERIFIABLE_WRAPPERS: unv = opaque = True; break
@@ -393,7 +397,9 @@ def _unwrap_shell_command_tokens_with_raw(
                     ew = walk_cli_flags(rem, _ENV_FLAG_SPEC)
                     if ew.bad_hit: unv = opaque = True; break
                     del rem[: ew.rest_index], flags[: ew.rest_index]
-                elif re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*\+?=", t): unv = unv or _is_dangerous_env_assignment(_pop())
+                elif re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*\+?=", t):
+                    if _is_dangerous_env_assignment(_pop()):
+                        unv = True
                 else: break
             if opaque: break
             if rem and rem[0] == "--": _pop()
@@ -456,20 +462,166 @@ def _parse_python_cli(arg_tokens: List[str]) -> Tuple[bool, str, str, List[str]]
     return (False, "none", "", []) if skip_next else ((True, "meta", "", []) if (arg_tokens and all(t in {"--version", "-V", "--help", "-h"} for t in arg_tokens)) else (True, "none", "", []))
 
 
-ParsedSubcmd = NamedTuple("ParsedSubcmd", [
-    ("raw", str), ("prec_delim", Optional[str]), ("next_delim", Optional[str]), ("unquoted", str),
-    ("group_delta", int), ("subshell_opens", int), ("subshell_closes", int), ("is_piped_in", bool),
-    ("raw_tokens", Tuple[Tuple[str, bool, bool], ...]), ("redir_targets", Tuple[str, ...]), ("has_in_redir", bool),
-    ("tokens", Tuple[str, ...]), ("token_uq", Tuple[bool, ...]), ("env_assigns", Tuple[Tuple[str, bool, str], ...]),
-    ("stripped_env", str), ("verb", str), ("raw_verb", str), ("args", Tuple[str, ...]),
-    ("arg_uq", Tuple[bool, ...]), ("unwrap_unv", bool), ("opaque", bool),
-])
+class ParsedSubcmd(NamedTuple):
+    raw: str
+    prec_delim: Optional[str]
+    next_delim: Optional[str]
+    unquoted: str
+    group_delta: int
+    subshell_opens: int
+    subshell_closes: int
+    is_piped_in: bool
+    raw_tokens: Tuple[Tuple[str, bool, bool], ...]
+    redir_targets: Tuple[str, ...]
+    has_in_redir: bool
+    tokens: Tuple[str, ...]
+    token_uq: Tuple[bool, ...]
+    env_assigns: Tuple[Tuple[str, bool, str], ...]
+    stripped_env: str
+    verb: str
+    raw_verb: str
+    args: Tuple[str, ...]
+    arg_uq: Tuple[bool, ...]
+    unwrap_unv: bool
+    opaque: bool
+    has_named_fd: bool = False
 
-ParsedCommand = NamedTuple("ParsedCommand", [
-    ("raw", str), ("cleaned", str), ("unquoted", str), ("has_nul_surr", bool), ("has_ansi_c", bool), ("has_subshell", bool),
-    ("has_heredoc_subst", bool), ("has_unclosed", bool), ("has_cmd_subst", bool), ("has_or", bool), ("has_masking", bool),
-    ("redir_targets", Tuple[str, ...]), ("subcmds", Tuple[ParsedSubcmd, ...]),
-])
+
+class ParsedCommand(NamedTuple):
+    raw: str
+    cleaned: str
+    unquoted: str
+    has_nul_surr: bool
+    has_ansi_c: bool
+    has_subshell: bool
+    has_heredoc_subst: bool
+    has_unclosed: bool
+    has_cmd_subst: bool
+    has_or: bool
+    has_masking: bool
+    redir_targets: Tuple[str, ...]
+    subcmds: Tuple[ParsedSubcmd, ...]
+    has_named_fd: bool = False
+
+
+_COMPOUND_CLOSER_EXPECT: Dict[str, Tuple[str, ...]] = {
+    "fi": ("then", "else"),
+    "done": ("do",),
+    "esac": ("case",),
+    "}": ("{",),
+}
+
+
+def _has_unbalanced_compound_blocks(subcmds: Sequence[ParsedSubcmd]) -> bool:
+    """Return True if unquoted compound-command keywords (if/fi, loop/do/done, case/esac, {/}) are unbalanced."""
+    stack: List[str] = []
+
+    def _mark_body_seen() -> None:
+        if stack and stack[-1].endswith("_empty"):
+            stack[-1] = stack[-1][:-6]
+
+    for sub in subcmds:
+        if sub.prec_delim in (";;", ";&", ";;&") and (not stack or stack[-1] != "case"):
+            return True
+        toks, uq = sub.tokens, sub.token_uq
+        idx, n = 0, len(toks)
+        saw_body = False
+        while idx < n:
+            if not uq[idx]:
+                if stack and stack[-1] == "case":
+                    rp = next((j for j in range(idx, n) if uq[j] and toks[j] == ")"), -1)
+                    if rp >= 0:
+                        idx = rp + 1
+                        continue
+                saw_body = True
+                break
+            tok = toks[idx]
+            if tok in ("(", "!", "coproc"):
+                _mark_body_seen()
+                idx += 1
+                continue
+            if tok == "time":
+                _mark_body_seen()
+                idx += 1
+                if idx < n and uq[idx] and toks[idx] == "-p":
+                    idx += 1
+                continue
+            if tok in ("{", "if", "while", "until"):
+                _mark_body_seen()
+                stack.append("{_empty" if tok == "{" else ("if_empty" if tok == "if" else "loop_empty"))
+                idx += 1
+                continue
+            if tok == "then":
+                if not stack or stack[-1] not in ("if", "elif"):
+                    return True
+                stack[-1] = "then_empty"
+                idx += 1
+                continue
+            if tok in ("elif", "else"):
+                if not stack or stack[-1] != "then":
+                    return True
+                stack[-1] = f"{tok}_empty"
+                idx += 1
+                continue
+            if tok in ("for", "select"):
+                _mark_body_seen()
+                stack.append("loop")
+                idx += 1
+                if idx + 1 < n and uq[idx + 1] and toks[idx + 1] == "do" and toks[idx] != "in":
+                    stack[-1] = "do_empty"
+                    idx += 2
+                    continue
+                break
+            if tok == "do":
+                if not stack or stack[-1] != "loop":
+                    return True
+                stack[-1] = "do_empty"
+                idx += 1
+                continue
+            if tok == "case":
+                _mark_body_seen()
+                stack.append("case")
+                idx += 1
+                in_pos = next((j for j in range(idx, n) if uq[j] and toks[j] == "in"), -1)
+                if in_pos >= 0:
+                    rp = next((j for j in range(in_pos + 1, n) if uq[j] and toks[j] == ")"), -1)
+                    if rp >= 0:
+                        idx = rp + 1
+                        continue
+                    if in_pos + 1 == n - 1 and uq[n - 1] and toks[n - 1] == "esac":
+                        stack.pop()
+                        break
+                break
+            if expected_tops := _COMPOUND_CLOSER_EXPECT.get(tok):
+                if not stack or stack[-1] not in expected_tops:
+                    return True
+                stack.pop()
+                idx += 1
+                while idx < n and uq[idx] and toks[idx] == ")":
+                    idx += 1
+                if idx < n:
+                    return True
+                break
+            if tok == "function" and idx + 1 < n:
+                _mark_body_seen()
+                idx += 2
+                if idx + 1 < n and uq[idx] and uq[idx + 1] and toks[idx] == "(" and toks[idx + 1] == ")":
+                    idx += 2
+                continue
+            if idx + 2 < n and uq[idx + 1] and uq[idx + 2] and toks[idx + 1] == "(" and toks[idx + 2] == ")":
+                _mark_body_seen()
+                idx += 3
+                continue
+            if stack and stack[-1] == "case":
+                rp = next((j for j in range(idx, n) if uq[j] and toks[j] == ")"), -1)
+                if rp >= 0:
+                    idx = rp + 1
+                    continue
+            saw_body = True
+            break
+        if saw_body or (idx == n and len(sub.raw_tokens) > n):
+            _mark_body_seen()
+    return bool(stack)
 
 
 def _first_subcmd(sc: str, parsed_sub: Optional[ParsedSubcmd]) -> Optional[ParsedSubcmd]:
@@ -490,22 +642,48 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
     has_ansi_c = any(k == "ansi" for k, _, _, _ in spans)
     unquoted = "".join('""' if k == "dq" else ("''" if k in ("sq", "ansi") else cleaned[s:e]) for k, s, e, _ in spans)
     has_cmd_subst = has_h_subst or any(("`" in seg or "$(" in seg or (k == "raw" and ("<(" in seg or ">(" in seg))) for k, s, e, _ in spans if k in ("raw", "dq") for seg in (cleaned[s:e],))
-    has_or = any("||" in cleaned[s:e] for k, s, e, _ in spans if k == "raw")
 
-    raw_parts, prec, last_start, skip_until, n = [], None, 0, 0, len(cleaned)
+    raw_parts, prec, last_start, skip_until, has_or = [], None, 0, 0, False
     for k, s, e, _ in spans:
         if k != "raw": continue
         for i in range(s, e):
             if i < skip_until: continue
             ch = cleaned[i]
-            delim, step = ((";;&", 3) if cleaned[i : i + 3] == ";;&" else ((cleaned[i : i + 2], 2) if cleaned[i : i + 2] in ("&&", "||", "|&", ";;", ";&") else (("&", 1) if ch == "&" and not ((i > 0 and cleaned[i - 1] in (">", "<")) or (i + 1 < n and cleaned[i + 1] == ">")) else ((ch, 1) if ch in (";", "|", "\n") else (None, 1)))))
+            is_clobber_bar = (
+                ch == "|"
+                and i > s
+                and cleaned[i - 1] == ">"
+                and (i == s + 1 or cleaned[i - 2] not in (">", "<", "&"))
+            )
+            if is_clobber_bar:
+                delim, step = None, 1
+            elif cleaned[i : i + 3] == ";;&":
+                delim, step = ";;&", 3
+            elif cleaned[i : i + 2] in ("&&", "||", "|&", ";;", ";&"):
+                delim, step = cleaned[i : i + 2], 2
+            elif ch == "&" and not ((i > s and cleaned[i - 1] in (">", "<")) or (i + 1 < e and cleaned[i + 1] == ">")):
+                delim, step = "&", 1
+            elif ch in (";", "|", "\n"):
+                delim, step = ch, 1
+            else:
+                delim, step = None, 1
             if delim is not None:
+                if delim == "||":
+                    has_or = True
                 part = cleaned[last_start:i].strip()
-                if part or prec == "&": raw_parts.append((prec, part))
-                if not (ch == "\n" and part == "" and prec in (None, "|", "|&", "&&", "||")): prec = delim
+                if not part and delim != "\n":
+                    if delim not in (";;", ";&", ";;&") or prec != "\n":
+                        has_unclosed = True
+                if part or prec == "&":
+                    raw_parts.append((prec, part))
+                if not (ch == "\n" and part == "" and prec in (None, "|", "|&", "&&", "||")):
+                    prec = delim
                 last_start = skip_until = i + step
     tail = cleaned[last_start:].strip()
-    if tail or prec == "&": raw_parts.append((prec, tail))
+    if not tail and prec in ("|", "|&", "&&", "||", ";;", ";&", ";;&"):
+        has_unclosed = True
+    if tail or prec == "&":
+        raw_parts.append((prec, tail))
 
     has_masking = any(d in ("||", "&") or (d in ("|", "|&", ";", "\n") and p and _SHELL_MASKING_TAIL_RE.match(p)) for d, p in raw_parts)
     subcmds, all_redirs, pipe_depth, subst_depth = [], [], 0, 0
@@ -532,6 +710,9 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
         if is_piped_in: pipe_depth = max(0, pipe_depth + g_delta)
         folded = _fold_shell_line_continuations(sc)
         raw_toks = _split_shell_tokens_raw_with_meta(folded, _preprocessed=True)
+        if any(is_r and (r_idx + 1 >= len(raw_toks) or raw_toks[r_idx + 1][1]) for r_idx, (_, is_r, _) in enumerate(raw_toks)):
+            has_unclosed = True
+        sc_named_fd = any(is_r and tok.startswith("{") for tok, is_r, _ in raw_toks)
         sc_redirs = _extract_redir_targets_from_raw(raw_toks)
         all_redirs.extend(sc_redirs)
         has_in = any(is_r and "<" in tok for tok, is_r, _ in raw_toks)
@@ -539,9 +720,12 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
         env_assigns, stripped_env = _parse_leading_env_assignments(folded)
         arg_uq: List[bool] = []; meta: Dict[str, bool] = {}
         verb, raw_verb, args_list, unwrap_unv = _unwrap_shell_command_tokens_with_raw(toks, uq, out_arg_flags=arg_uq, out_meta=meta)
-        subcmds.append(ParsedSubcmd(sc, p_delim, next_delim, sc_uq, g_delta, opens, closes, is_piped_in, tuple(raw_toks), sc_redirs, has_in, tuple(toks), tuple(uq), tuple(env_assigns), stripped_env, verb, raw_verb, tuple(args_list), tuple(arg_uq), unwrap_unv, bool(meta.get("opaque"))))
+        subcmds.append(ParsedSubcmd(sc, p_delim, next_delim, sc_uq, g_delta, opens, closes, is_piped_in, tuple(raw_toks), sc_redirs, has_in, tuple(toks), tuple(uq), tuple(env_assigns), stripped_env, verb, raw_verb, tuple(args_list), tuple(arg_uq), unwrap_unv, bool(meta.get("opaque")), sc_named_fd))
+    if subst_depth != 0 or _has_unbalanced_compound_blocks(subcmds):
+        has_unclosed = True
     has_subshell = any(s.subshell_opens or s.subshell_closes for s in subcmds)
-    return ParsedCommand(cmd, cleaned, unquoted, has_nul_surr, has_ansi_c, has_subshell, has_h_subst, has_unclosed, has_cmd_subst, has_or, has_masking, tuple(all_redirs), tuple(subcmds))
+    has_named_fd = any(s.has_named_fd for s in subcmds)
+    return ParsedCommand(cmd, cleaned, unquoted, has_nul_surr, has_ansi_c, has_subshell, has_h_subst, has_unclosed, has_cmd_subst, has_or, has_masking, tuple(all_redirs), tuple(subcmds), has_named_fd)
 
 
 def _has_unquoted_cmd_subst(cmd: str) -> bool:
@@ -597,10 +781,10 @@ def _parse_git_subcmd_tokens(sc: str, *, allow_config_flags: bool = True, parsed
 
 def _is_git_only_command(cmd: str, *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     if parsed_sub is not None:
-        return not ("$(" in parsed_sub.raw or "`" in parsed_sub.raw or parsed_sub.redir_targets or "<(" in parsed_sub.unquoted or ">(" in parsed_sub.unquoted) and _parse_git_subcmd_tokens(parsed_sub.raw, allow_config_flags=True, parsed_sub=parsed_sub) is not None
+        return not ("$(" in parsed_sub.raw or "`" in parsed_sub.raw or parsed_sub.redir_targets or parsed_sub.has_named_fd or "<(" in parsed_sub.unquoted or ">(" in parsed_sub.unquoted) and _parse_git_subcmd_tokens(parsed_sub.raw, allow_config_flags=True, parsed_sub=parsed_sub) is not None
     if not cmd or "$(" in cmd or "`" in cmd: return False
     p = parsed if parsed is not None else parse_shell_command(cmd)
-    return bool(p.subcmds) and not (p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.redir_targets or "<(" in p.unquoted or ">(" in p.unquoted) and all(_parse_git_subcmd_tokens(s.raw, allow_config_flags=True, parsed_sub=s) is not None for s in p.subcmds)
+    return bool(p.subcmds) and not (p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.has_named_fd or p.redir_targets or "<(" in p.unquoted or ">(" in p.unquoted) and all(_parse_git_subcmd_tokens(s.raw, allow_config_flags=True, parsed_sub=s) is not None for s in p.subcmds)
 
 
 def _is_safe_git_inspection_command(cmd: str, *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
@@ -660,12 +844,12 @@ _UNSAFE_EVAL_FLAG_OPTS: Dict[str, Tuple[frozenset[str], str]] = {
 
 def _is_unsafe_eval_command(cmd_str: str, *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     if parsed_sub is not None:
-        if parsed_sub.redir_targets or parsed_sub.subshell_opens or parsed_sub.subshell_closes: return True
+        if parsed_sub.redir_targets or parsed_sub.has_named_fd or parsed_sub.subshell_opens or parsed_sub.subshell_closes: return True
         subs: Tuple[ParsedSubcmd, ...] = (parsed_sub,)
     else:
         if not cmd_str: return False
         p = parsed if parsed is not None else parse_shell_command(cmd_str)
-        if p.has_nul_surr or p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.redir_targets: return True
+        if p.has_nul_surr or p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_named_fd or p.redir_targets: return True
         subs = p.subcmds
     for s in subs:
         if s.unwrap_unv or s.opaque: return True

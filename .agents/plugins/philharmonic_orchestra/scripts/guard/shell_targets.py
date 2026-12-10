@@ -202,7 +202,7 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
     has_unv = (
         p.has_nul_surr or eff_p.has_nul_surr or eff_p.has_ansi_c or eff_p.has_subshell or _payload_has_raw_cr(cmd, safe_payload)
         or p.has_heredoc_subst or eff_p.has_heredoc_subst or (check_unclosed and (p.has_unclosed or eff_p.has_unclosed))
-        or p.has_cmd_subst or eff_p.has_cmd_subst or "<(" in eff_p.unquoted or ">(" in eff_p.unquoted
+        or p.has_cmd_subst or eff_p.has_cmd_subst or p.has_named_fd or eff_p.has_named_fd or "<(" in eff_p.unquoted or ">(" in eff_p.unquoted
         or bool(re.search(r"(?:^|[;&|\n({]\s*)(?:(?:if|then|elif|else|do|while|until|coproc|time|!)\s+)*(?:function\b|case\b|coproc\b|[^\s;|&()<>'\"`]+?\s*\(\s*\))", eff_p.unquoted))
     )
     initial_cwd = cwd or str(PROJECT_ROOT)
@@ -218,7 +218,7 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
         has_in_redir = sc_has_in or stdin_exec
         write_targets.extend(sub.redir_targets)
         verb, raw_tok, args = sub.verb, sub.raw_verb, list(sub.args)
-        stdin_exec, has_unv = stdin_exec or (verb == "exec" and sc_has_in), has_unv or sub.unwrap_unv or sub.opaque or bool(sub.subshell_opens or sub.subshell_closes)
+        stdin_exec, has_unv = stdin_exec or (verb == "exec" and sc_has_in), has_unv or sub.unwrap_unv or sub.opaque or sub.has_named_fd or bool(sub.subshell_opens or sub.subshell_closes)
         if verb and Path(raw_tok).name.lower() != "orchestrator_guard.py" and not _is_canonical_cmd_path(verb, raw_tok):
             has_unv = _flag_prot([raw_tok, *args]) or True
 
@@ -353,7 +353,7 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
 def _is_mutating_or_wrapper_shell_subcmd(sc: str, cwd: str = "", payload: Optional[Dict[str, Any]] = None, *, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     """Return True if a shell subcommand uses a mutating verb or shell/exec wrapper (beyond pure redirs on readonly verbs)."""
     if parsed_sub is not None:
-        p = ParsedCommand(parsed_sub.raw, parsed_sub.raw, parsed_sub.unquoted, False, False, bool(parsed_sub.subshell_opens or parsed_sub.subshell_closes), False, False, False, False, False, parsed_sub.redir_targets, (parsed_sub,))
+        p = ParsedCommand(parsed_sub.raw, parsed_sub.raw, parsed_sub.unquoted, False, False, bool(parsed_sub.subshell_opens or parsed_sub.subshell_closes), False, False, False, False, False, parsed_sub.redir_targets, (parsed_sub,), parsed_sub.has_named_fd)
         wts, unv = _extract_shell_write_targets(parsed_sub.raw, [parsed_sub.raw], cwd=cwd, payload=payload, parsed=p)
         return True if unv else (bool(wts) and parsed_sub.verb not in SAFE_READONLY_SHELL_VERBS)
     p = parse_shell_command(sc)

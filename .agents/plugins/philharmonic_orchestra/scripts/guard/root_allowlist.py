@@ -164,7 +164,7 @@ def _is_root_allowlisted_command(
     if not cmd or not cmd.strip():
         return True
     p = parsed if parsed is not None else parse_shell_command(cmd)
-    if p.has_nul_surr or p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or _payload_has_raw_cr(cmd, payload):
+    if p.has_nul_surr or p.has_ansi_c or p.has_subshell or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_named_fd or _payload_has_raw_cr(cmd, payload):
         return False
     if "<<" in p.unquoted or "<(" in p.unquoted or ">(" in p.unquoted or not sub_cmds or re.search(
         r"(?:^|[;&|\n({]\s*)(?:(?:if|then|elif|else|do|while|until|time|!)\s+)*(?:function\s+\w+|(?:coproc|case|select)\b)|\b\w+\s*\(\s*\)\s*\{",

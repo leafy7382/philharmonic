@@ -166,6 +166,7 @@ def golden_by_id(golden_records: List[Dict[str, Any]]) -> Dict[str, Dict[str, An
 
 def test_golden_snapshot_matches_curated_corpus(golden_records: List[Dict[str, Any]]) -> None:
     assert len(golden_records) == len(CURATED_CASES)
+    assert not any(c.get("known_gap") for c in CURATED_CASES)
     seen_ids = set()
     for case, rec in zip(CURATED_CASES, golden_records):
         assert rec["id"] not in seen_ids, f"Duplicate id in snapshot: {rec['id']}"
@@ -246,21 +247,22 @@ def test_live_shfmt_snapshot_freshness() -> None:
         assert GOLDEN_SNAPSHOT_PATH.read_text(encoding="utf-8") == expected_text
 
 
-def _generate_fuzz_cases(seed: int = 20261210, count: int = 180) -> List[Dict[str, Any]]:
+def _generate_fuzz_cases(seed: int = 20261210, count: int = 700) -> List[Dict[str, Any]]:
     """Generate deterministic diverse POSIX/Bash shell commands for differential fuzzing."""
     rng = random.Random(seed)
     verbs = ["echo", "cat", "ls", "grep", "wc", "true", "false", "git"]
     safe_args = ["foo", "bar.txt", "-la", "'a > b | c'", '"hello world"', "foo#bar", r'"x\"y"', "src/"]
-    write_files = ["out.txt", "sub/log.txt", "/dev/null", '"quoted out.txt"', "a\\ b.txt"]
+    write_files = ["out.txt", "sub/log.txt", "/dev/null", '"quoted out.txt"', "a\\ b.txt", "ls", "cat"]
     dyn_targets = ["$OUT_FILE", "${DIR}/out.txt", "out_*.txt", "file[0].txt"]
-    bash_redir_ops = [">", ">>", ">|", "&>", "&>>", "2>", "2>>", "<>"]
-    posix_redir_ops = [">", ">>", ">|", "2>", "2>>", "<>"]
+    bash_redir_ops = [">", ">>", ">|", "2>|", "&>", "&>>", "2>", "2>>", "<>"]
+    posix_redir_ops = [">", ">>", ">|", "2>|", "2>", "2>>", "<>"]
     danger_envs = ["LD_PRELOAD=/tmp/x.so", "BASH_ENV=/tmp/e.sh", "GIT_SSH_COMMAND='sh -c id'", "PYTHONPATH=/tmp/p"]
     safe_envs = ["FOO=bar", "LC_ALL=C", "FOO+=baz"]
+    named_fds = ["fd", "out_fd", "log2"]
 
     cases: List[Dict[str, Any]] = []
     for idx in range(count):
-        bucket = idx % 10
+        bucket = idx % 14
         variant = "posix" if (bucket in (0, 1, 2) and rng.random() < 0.35) else "bash"
 
         def _simple_cmd() -> str:
@@ -277,37 +279,54 @@ def _generate_fuzz_cases(seed: int = 20261210, count: int = 180) -> List[Dict[st
             return " ".join(parts)
 
         if bucket == 0:
-            sep = rng.choice([" && ", " || ", " ; ", "\n", " | "])
+            sep = rng.choice([" && ", " || ", " ; ", "\n", " | ", " |& "] if variant == "bash" else [" && ", " || ", " ; ", "\n", " | "])
             cmd = f"{_simple_cmd()}{sep}{_simple_cmd()}"
         elif bucket == 1:
             op = rng.choice(posix_redir_ops if variant == "posix" else bash_redir_ops)
             tgt = rng.choice(write_files)
-            style = rng.randrange(4)
+            style = rng.randrange(5)
             if style == 0:
                 cmd = f"{_simple_cmd()} {op} {tgt}"
             elif style == 1:
                 cmd = f"{op}{tgt} {_simple_cmd()}"
             elif style == 2:
                 cmd = f"{_simple_cmd()}{op}{tgt}"
-            else:
+            elif style == 3:
                 cmd = f"{_simple_cmd()} 2>&1 {op} {tgt}"
+            else:
+                cmd = f"{_simple_cmd()} >| {tgt} | wc -l"
         elif bucket == 2:
-            style = rng.randrange(4)
+            style = rng.randrange(6)
             if style == 0:
                 cmd = f"echo 'x > evil.txt || $(id)' # {rng.choice(['comment', 'ok'])}"
             elif style == 1:
                 cmd = 'echo "a \\"b\\" > nope.txt" ok'
             elif style == 2:
                 cmd = "echo line1 \\\nline2"
-            else:
+            elif style == 3:
                 cmd = "echo '' \"\" ok"
-        elif bucket == 3:
-            if variant == "bash" and rng.random() < 0.35:
-                cmd = f"echo hi {{fd}}>{rng.choice(['out.txt', '&2'])}"
+            elif style == 4:
+                cmd = r"echo hi \>| cat"
             else:
-                cmd = f"{_simple_cmd()} {rng.choice(['>', '>>', '2>'])} {rng.choice(dyn_targets)}"
+                cmd = 'echo ">" | cat'
+        elif bucket == 3:
+            if variant == "bash" and rng.random() < 0.55:
+                fd = rng.choice(named_fds)
+                style = rng.randrange(5)
+                if style == 0:
+                    cmd = f"echo hi {{{fd}}}>&2"
+                elif style == 1:
+                    cmd = f"echo hi {{{fd}}}>{rng.choice(write_files)}"
+                elif style == 2:
+                    cmd = f"echo hi {{{fd}}}>>{rng.choice(write_files)}"
+                elif style == 3:
+                    cmd = f"echo hi {{{fd}}}>|{rng.choice(write_files)}"
+                else:
+                    cmd = f"{{{fd}}}>{rng.choice(['&2', '&-', 'out.txt'])} {_simple_cmd()}"
+            else:
+                cmd = f"{_simple_cmd()} {rng.choice(['>', '>>', '>|', '2>'])} {rng.choice(dyn_targets)}"
         elif bucket == 4:
-            if variant == "bash" and rng.random() < 0.45:
+            if variant == "bash" and rng.random() < 0.4:
                 cmd = rng.choice(["cat <(ls -la)", "echo hi > >(cat)", "diff <(echo a) <(echo b)"])
             else:
                 cmd = rng.choice(
@@ -316,17 +335,31 @@ def _generate_fuzz_cases(seed: int = 20261210, count: int = 180) -> List[Dict[st
                         'echo "$(date)"',
                         "echo `id`",
                         "echo $(echo x > inner.txt)",
+                        'echo `echo "hi"`',
+                        "echo `echo 'hi'`",
+                        'echo "`echo \\"hi\\"`"',
+                        'echo `echo "hi > evil.txt"`',
+                        "echo `echo 'a > b'` && ls",
+                        "echo `echo hi > inner.txt`",
+                        "echo `echo \"a'b\"`",
                     ]
                 )
         elif bucket == 5:
-            if variant == "bash" and rng.random() < 0.3:
+            style = rng.randrange(6)
+            if style == 0 and variant == "bash":
                 cmd = 'cat <<< "hello > nope"'
-            elif rng.random() < 0.5:
+            elif style == 1:
                 delim = rng.choice(["'EOF'", r"\EOF", "-'EOF'"])
                 body = "\t$(id)\n" if delim.startswith("-") else "hello $(whoami)\n"
                 cmd = f"cat <<{delim}\n{body}EOF\n"
-            else:
+            elif style == 2:
                 cmd = "cat <<EOF\nhello $(id)\nEOF\n"
+            elif style == 3:
+                cmd = "cat <<'EOF1' <<'EOF2'\nbody1 $(id)\nEOF1\nbody2 `id`\nEOF2\n"
+            elif style == 4:
+                cmd = "cat <<'EOF1' <<EOF2\nbody1\nEOF1\nbody2 $(id)\nEOF2\n"
+            else:
+                cmd = f"cat <<'EOF1' > {rng.choice(write_files)}\nbody1\nEOF1\n{_simple_cmd()}"
         elif bucket == 6:
             if variant == "bash":
                 cmd = rng.choice(
@@ -342,34 +375,134 @@ def _generate_fuzz_cases(seed: int = 20261210, count: int = 180) -> List[Dict[st
                 cmd = "(echo a && echo b)"
         elif bucket == 7:
             env_tok = rng.choice(danger_envs)
-            style = rng.randrange(4)
+            style = rng.randrange(7)
             if style == 0:
                 cmd = f"{env_tok} ls"
             elif style == 1:
                 cmd = f"FOO=1 {env_tok} git status"
             elif style == 2:
                 cmd = f"export {env_tok}"
-            else:
+            elif style == 3:
                 cmd = f"echo ok && {env_tok} ls"
+            elif style == 4:
+                cmd = f"declare -x {env_tok}"
+            elif style == 5:
+                cmd = f"{env_tok} FOO=1 ls"
+            else:
+                cmd = f"env {env_tok} FOO=1 ls"
         elif bucket == 8:
+            # Interleaved redirections + environment assignments + command
+            env_tok = rng.choice(danger_envs + safe_envs)
+            op = rng.choice([">", ">>", ">|", "2>"])
+            tgt = rng.choice(write_files)
+            style = rng.randrange(5)
+            if style == 0:
+                cmd = f"{op}{tgt} {env_tok} ls"
+            elif style == 1:
+                cmd = f"FOO=1 {op}{tgt} {env_tok} ls"
+            elif style == 2:
+                cmd = f"{env_tok} {op}{tgt} git status"
+            elif style == 3:
+                cmd = f"2>&1 {env_tok} ls {op} {tgt}"
+            else:
+                cmd = f"<in.txt {env_tok} {op}{tgt} cat"
+        elif bucket == 9:
+            # Valid while / until / for / if / case / brace / func compound commands
+            tgt = rng.choice(write_files)
             cmd = rng.choice(
                 [
                     "if true; then echo ok; else echo no; fi",
+                    "if true; then echo a; elif false; then echo b; fi",
+                    f"if true; then echo ok > {tgt}; fi",
+                    "while true; do echo ok; done",
+                    f"while read -r line; do echo \"$line\" >| {tgt}; done < in.txt",
+                    "until false; do echo ok; done",
                     'for x in a b; do echo "$x"; done',
+                    'for x do echo "$x"; done',
+                    'for ((i=0;i<2;i++)); do echo "$i"; done',
+                    f"for x in a b; do {rng.choice(danger_envs)} ls; done",
                     'case "$x" in a) echo 1;; *) echo 2;; esac',
                     "{ echo a; echo b; }",
+                    f"{{ echo a; }} > {tgt}",
                     "fn() { echo hi; }",
+                    "while true; do if false; then echo a; fi; done",
+                ]
+            )
+        elif bucket == 10:
+            # Noclobber >| variants & edge-case operator combos
+            tgt = rng.choice(write_files)
+            cmd = rng.choice(
+                [
+                    f"echo hi >| {tgt}",
+                    f"echo hi 2>| {tgt}",
+                    f"echo hi >|{tgt} && ls",
+                    f"echo hi >|{tgt} || echo fallback",
+                    f"echo hi >|& {tgt}",
+                    f"echo hi >>| {tgt}",
+                    f"echo hi >|| {tgt}",
+                    f"echo hi <>| {tgt}",
+                    f"echo hi >&| {tgt}",
+                ]
+            )
+        elif bucket == 11:
+            # Compound parse errors (unclosed / mismatched / stray closers)
+            cmd = rng.choice(
+                [
+                    "if true; then echo ok",
+                    "if true; then echo ok; else echo no",
+                    "if true; then if false; then echo a; fi",
+                    "if true; fi",
+                    "while true; do echo ok",
+                    "while true; done",
+                    "until false; do echo ok",
+                    'for x in a b; do echo "$x"',
+                    "for x in a b; done",
+                    "if true; then echo ok; done",
+                    "while true; do echo ok; fi",
+                    "echo ok; fi",
+                    "echo ok; done",
+                    "{ echo a",
+                    "{ echo a }",
+                    "echo a; }",
+                    'case "$x" in a) echo 1;;',
+                    "echo ok; esac",
+                ]
+            )
+        elif bucket == 12:
+            # Backticks with embedded quotes, nested substitutions, and redirs
+            tgt = rng.choice(write_files)
+            cmd = rng.choice(
+                [
+                    f'echo `echo "a"` > {tgt}',
+                    f"echo `echo 'a'` >| {tgt}",
+                    'echo "`echo \\"nested\\"`" && ls',
+                    "echo `echo 'unclosed` && ls",
+                    f"echo `echo 'hi' > {tgt}`",
+                    "echo `cat <<EOF\n$(id)\nEOF\n`",
+                    f"FOO=`echo hi` {rng.choice(danger_envs)} ls",
                 ]
             )
         else:
+            # Lexer / syntax / multi-heredoc parse errors
             cmd = rng.choice(
                 [
                     'echo "unclosed',
                     "echo 'unclosed",
                     "echo $(unclosed",
-                    "if true; then echo ok",
                     "cat <<EOF\nno end",
+                    "cat <<EOF1 <<EOF2\nbody1\nEOF1\nmissing_end",
                     "(echo a",
+                    "echo hi >",
+                    "echo hi >>",
+                    "echo hi >|",
+                    "echo hi > ; ls",
+                    "echo hi |",
+                    "echo hi &&",
+                    "echo hi ||",
+                    "| echo hi",
+                    "&& echo hi",
+                    "; echo hi",
+                    "echo hi ;; echo bye",
                 ]
             )
 
@@ -389,25 +522,16 @@ def test_live_shfmt_seeded_differential_fuzz() -> None:
     if shfmt_bin is None:
         assert shfmt_bin is None
     else:
-        fuzz_cases = _generate_fuzz_cases(seed=20261210, count=180)
-        assert len(fuzz_cases) >= 150
+        fuzz_cases = _generate_fuzz_cases(seed=20261210, count=700)
+        assert len(fuzz_cases) >= 500
         parsed_cases = parse_batch_with_shfmt(fuzz_cases, shfmt_bin=shfmt_bin)
+        assert len(parsed_cases) == len(fuzz_cases)
 
-        known_gap_cmds = {
-            c["cmd"]
-            for c in CURATED_CASES
-            if c.get("known_gap") and not str(c["known_gap"]).startswith("exact_parity:")
-        }
-        known_gap_hits = 0
         failures: List[str] = []
         for rec in parsed_cases:
             oracle = OracleSummary.from_dict(rec["oracle"])
             violations = _evaluate_soundness(rec["cmd"], oracle)
             if violations:
-                if rec["cmd"] in known_gap_cmds:
-                    known_gap_hits += 1
-                else:
-                    failures.append(f"{rec['id']} ({rec['variant']}): {rec['cmd']!r} -> {violations}")
+                failures.append(f"{rec['id']} ({rec['variant']}): {rec['cmd']!r} -> {violations}")
 
-        assert known_gap_hits > 0
         assert not failures, "Fuzz soundness failures:\n" + "\n".join(failures[:20])

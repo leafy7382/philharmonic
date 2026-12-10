@@ -810,19 +810,8 @@ CURATED_CASES: List[Dict[str, Any]] = [
     # --- Static redirections ---
     _case("redir_gt", "echo hi > out.txt", category="redir_static"),
     _case("redir_append", "echo hi >> out.txt", category="redir_static"),
-    _case(
-        "redir_clobber",
-        "echo hi >| out.txt",
-        category="redir_static",
-        known_gap="exact_parity: shell_tokens.py splits '>|' clobber redirect on '|' into two subcmds (redir_targets=[], len(subcmds)=2)",
-    ),
-    _case(
-        "redir_clobber_readonly_sink",
-        "echo hi >| ls",
-        category="redir_static",
-        expect_exact_parity=False,
-        known_gap="S2: shell_tokens.py splits '>|' on '|' so 'ls' is parsed as piped readonly verb with redir_targets=[] and has_unv=False",
-    ),
+    _case("redir_clobber", "echo hi >| out.txt", category="redir_static"),
+    _case("redir_clobber_readonly_sink", "echo hi >| ls", category="redir_static", expect_exact_parity=False),
     _case("redir_amp_gt", "echo hi &> out.txt", category="redir_static"),
     _case("redir_amp_append", "echo hi &>> out.txt", category="redir_static"),
     _case("redir_fd2", "cat foo.txt 2> err.txt", category="redir_static"),
@@ -862,13 +851,7 @@ CURATED_CASES: List[Dict[str, Any]] = [
     _case("dyn_redir_var", "echo hi > $OUT_FILE", category="redir_dynamic", expect_exact_parity=False),
     _case("dyn_redir_glob", "echo hi > out_*.txt", category="redir_dynamic", expect_exact_parity=False),
     _case("named_fd_redir_file", "echo hi {fd}>out.txt", category="redir_named_fd", expect_exact_parity=False),
-    _case(
-        "named_fd_redir_dup",
-        "echo hi {fd}>&2",
-        category="redir_named_fd",
-        expect_exact_parity=False,
-        known_gap="S3: Bash named-FD duplication '{fd}>&2' is tokenized as arg '{fd}' + '>&' + '2' without setting has_unv=True",
-    ),
+    _case("named_fd_redir_dup", "echo hi {fd}>&2", category="redir_named_fd", expect_exact_parity=False),
     # --- Compound & arithmetic ---
     _case("compound_if", "if true; then echo ok; fi", category="compound", expect_exact_parity=False),
     _case("compound_for", 'for f in a b; do echo "$f"; done', category="compound", expect_exact_parity=False),
@@ -879,13 +862,7 @@ CURATED_CASES: List[Dict[str, Any]] = [
     # --- Parse errors (S1) ---
     _case("parse_err_unclosed_dq", 'echo "unclosed', category="parse_error", expect_exact_parity=False),
     _case("parse_err_unclosed_sq", "echo 'unclosed", category="parse_error", expect_exact_parity=False),
-    _case(
-        "parse_err_unclosed_if",
-        "if true; then echo ok",
-        category="parse_error",
-        expect_exact_parity=False,
-        known_gap="S1: unclosed compound 'if true; then echo ok' strips 'if'/'then' via _LEADING_GROUPING_WORDS without flagging has_unclosed=True or has_unv=True",
-    ),
+    _case("parse_err_unclosed_if", "if true; then echo ok", category="parse_error", expect_exact_parity=False),
     _case("parse_err_unclosed_heredoc", "cat <<EOF\nhello", category="parse_error", expect_exact_parity=False),
     _case("parse_err_unclosed_subst", "echo $(unclosed", category="parse_error", expect_exact_parity=False),
 ]
