@@ -385,7 +385,7 @@ def _handle_pre_tool_run_command(
         _get_subagent_allowed_files, _is_artifact_path, _is_non_code_cleanup_target,
         _is_tmp_path, _resolve_cmd_target, _rm_target_touches_source_code,
     )
-    from guard.root_allowlist import _is_readonly_subagent_allowlisted_command
+    from guard.root_allowlist import _is_readonly_subagent_allowlisted_command, _is_safe_git_stage_or_commit
     from guard.shell_targets import _extract_shell_write_targets, _validate_shell_allowlist
     from guard.shell_tokens import _is_declared_eval_command, _is_deletion_only_eval_command, _is_verified_pure_rm, parse_shell_command
     from guard.subagent_policy import _check_and_record_direct_budget
@@ -402,17 +402,21 @@ def _handle_pre_tool_run_command(
     if not is_declared_deletion_eval and (allowed_files := _get_subagent_allowed_files(payload, state)) is not None:
         if allowlist_denial := _validate_shell_allowlist(cmd, sub_cmds, cwd, allowed_files, payload, allowlist_label="ALLOWED_FILES", parsed=cmd_parsed):
             return allowlist_denial
-    if not (_is_within_allowed_roots(cwd, roots) and _stays_in_workspace_with_venv(cmd, cwd, roots, payload, cmd_parsed)):
-        return {"decision": "ask"}
-    if budget_denial := _check_and_record_direct_budget(payload, "run_command", args, state, parsed=cmd_parsed):
-        return budget_denial
-    write_targets, has_unv_mut = (guard_wts, guard_has_unv) if cmd.strip() == guard_cmd else _extract_shell_write_targets(cmd, sub_cmds, cwd=cwd, payload=payload, parsed=cmd_parsed)
-    non_exempt = [_resolve_cmd_target(wt, cwd) for wt in write_targets if not _is_artifact_path(_resolve_cmd_target(wt, cwd), payload) and not _is_tmp_path(_resolve_cmd_target(wt, cwd))]
     is_root_safe_git = (
         _is_root_orchestrator(payload, state)
         and bool(cmd.strip())
         and _is_root_safe_git_stage_commit_chain(cmd, cmd_parsed.cleaned, sub_cmds, cwd, payload, parsed=cmd_parsed)
     )
+    ws_ok = _stays_in_workspace_with_venv(cmd, cwd, roots, payload, cmd_parsed) or (
+        is_root_safe_git
+        and all(_is_safe_git_stage_or_commit(list(s.args), cwd, payload) or _command_stays_in_workspace(s.raw, cwd, roots) for s in cmd_parsed.subcmds)
+    )
+    if not (_is_within_allowed_roots(cwd, roots) and ws_ok):
+        return {"decision": "ask"}
+    if budget_denial := _check_and_record_direct_budget(payload, "run_command", args, state, parsed=cmd_parsed):
+        return budget_denial
+    write_targets, has_unv_mut = (guard_wts, guard_has_unv) if cmd.strip() == guard_cmd else _extract_shell_write_targets(cmd, sub_cmds, cwd=cwd, payload=payload, parsed=cmd_parsed)
+    non_exempt = [_resolve_cmd_target(wt, cwd) for wt in write_targets if not _is_artifact_path(_resolve_cmd_target(wt, cwd), payload) and not _is_tmp_path(_resolve_cmd_target(wt, cwd))]
     if (non_exempt or has_unv_mut) and not is_root_safe_git and not is_declared_deletion_eval:
         is_pure_rm = _is_verified_pure_rm(cmd_parsed, write_targets, has_unv_mut)
         if not (is_pure_rm and (not non_exempt or all(_is_non_code_cleanup_target(wt) for wt in non_exempt))):

@@ -69,10 +69,13 @@ def _extract_positional_args(
 def _parse_git_tokens(arg_tokens: List[str], cur_dir: str, payload: Dict[str, Any], *, require_allowed_roots: bool = False, allow_git_dir: bool = True) -> Optional[Tuple[str, List[str], str]]:
     """Parse git global options and return (subcmd, sub_args, eff_dir) or None if unsafe."""
     subcmd, sub_args, eff_dir, skip_opt = "", [], cur_dir, ""
-    _bad_opt = lambda t: (
-        t in _BAD_GIT_OPTS or t.startswith(_BAD_GIT_PREFIXES) or (t.startswith("-c") and not t.startswith("--") and len(t) > 2)
-        or (t.startswith("--") and len(opt := t.partition("=")[0]) >= 4 and opt not in (_GIT_GLOBAL_BOOL_OPTS | _GIT_GLOBAL_VAL_OPTS) and any(b.startswith(opt) for b in _BAD_GIT_OPTS if b.startswith("--")))
-    )
+    def _bad_opt(t: str, in_sub: bool = False) -> bool:
+        if t.startswith("-c") and not t.startswith("--"):
+            return not in_sub
+        return (
+            t in _BAD_GIT_OPTS or t.startswith(_BAD_GIT_PREFIXES)
+            or (t.startswith("--") and len(opt := t.partition("=")[0]) >= 4 and opt not in (_GIT_GLOBAL_BOOL_OPTS | _GIT_GLOBAL_VAL_OPTS) and any(b.startswith(opt) for b in _BAD_GIT_OPTS if b.startswith("--")))
+        )
 
     def _safe_val(opt_name: str, val: str) -> bool:
         nonlocal eff_dir
@@ -98,7 +101,7 @@ def _parse_git_tokens(arg_tokens: List[str], cur_dir: str, payload: Dict[str, An
             if tok.startswith("-"): return None
             subcmd, sub_args = tok.lower(), arg_tokens[idx + 1 :]
             break
-    if skip_opt or any("ext::" in t.lower() or "fd::" in t.lower() for t in sub_args) or any(_bad_opt(t) for t in sub_args[: (sub_args.index("--") if "--" in sub_args else len(sub_args))]):
+    if skip_opt or any("ext::" in t.lower() or "fd::" in t.lower() for t in sub_args) or any(_bad_opt(t, True) for t in sub_args[: (sub_args.index("--") if "--" in sub_args else len(sub_args))]):
         return None
     return subcmd, sub_args, eff_dir
 
@@ -143,6 +146,8 @@ def _is_safe_readonly_git_tokens(arg_tokens: List[str], cur_dir: str, payload: D
                 FlagSpec(bad_opts=frozenset({"--output", "--open-files-in-pager", "-O"}), bad_short_chars="O", stop_at_dd=False, gnu_abbrev=True),
             ).bad_hit
         )
+    if subcmd == "worktree":
+        return bool(sub_args) and sub_args[0] == "list" and all(t in {"--porcelain", "-v", "--verbose", "-z"} for t in sub_args[1:])
     return subcmd == "fsck" and not walk_cli_flags(sub_args, FlagSpec(bad_opts=frozenset({"--lost-found"}), stop_at_dd=False, gnu_abbrev=True)).bad_hit
 
 

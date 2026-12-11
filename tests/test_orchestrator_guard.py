@@ -6298,6 +6298,237 @@ class TestOrchestratorGuard(unittest.TestCase):
         finally:
             shutil.rmtree(ws, ignore_errors=True)
 
+    def test_safe_git_manipulation_relaxations(self) -> None:
+        root_p = self._brain_payload("root-git-relax", lastUserInput="/philharmonic git relax")
+        orchestrator_guard._cli_activate(root_p)
+
+        # 1. Read-only git worktree list allowed on Root, RO/scratch subagents, and implementer
+        ro_wt_cmds = ("git worktree list", "git worktree list --porcelain", "git worktree list -v", "git worktree list --verbose -z", "git worktree list --porcelain -z")
+        for idx, cmd in enumerate(ro_wt_cmds, start=1):
+            self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root must allow {cmd!r}")
+
+        # 2. Root safe non-destructive mutating git commands allowed (and never ask or dirty test_receipt)
+        allowed_root_git = (
+            'git commit --amend -m "Amend msg"',
+            "git commit --amend --no-edit",
+            "git branch feat/new",
+            "git branch feat/new main",
+            "git branch -q feat/new",
+            "git branch -d feat/old",
+            "git branch --delete feat/a feat/b",
+            "git branch -m old-name new-name",
+            "git branch --move new-name",
+            "git switch main",
+            "git switch -c feat/sw",
+            "git switch -c feat/sw main",
+            "git switch --track -c feat/tr origin/main",
+            "git switch --detach HEAD",
+            "git switch -qc feat/qc",
+            "git checkout main",
+            "git checkout -b feat/co",
+            "git checkout -b feat/co main",
+            "git checkout --detach HEAD",
+            "git checkout -q --track origin/main",
+            "git merge --abort",
+            "git merge --ff-only origin/main",
+            "git merge --no-edit feat/a",
+            'git merge -m "Merge feat" --no-ff feat/a',
+            "git merge --no-commit feat/a",
+            "git merge --squash feat/a",
+            "git cherry-pick --abort",
+            "git cherry-pick abc1234",
+            "git cherry-pick --no-edit -x abc1234 def5678",
+            "git cherry-pick -n abc1234",
+            "git cherry-pick -s feat/a",
+            "git fetch",
+            "git fetch origin",
+            "git fetch origin main",
+            "git fetch --prune origin",
+            "git fetch --all --tags -q",
+            "git fetch origin refs/heads/main:refs/remotes/origin/main",
+            "git pull --ff-only",
+            "git pull --ff-only origin main",
+            "git pull --ff-only -p --tags origin",
+            "git restore --staged README.md",
+            "git restore -S README.md",
+            "git restore --staged -- README.md",
+            "git reset HEAD -- README.md",
+            "git reset -- README.md",
+            "git worktree add ../sibling-wt -b feat/wt",
+            "git worktree add ../sibling-wt -b feat/wt main",
+            "git worktree add .worktrees/wt1 -b feat/wt1",
+            "git worktree add --detach ../sibling-wt HEAD",
+            "git worktree remove ../sibling-wt",
+            "git worktree remove .worktrees/wt1",
+            "git worktree prune",
+            "git worktree prune -n -v",
+            "git fetch origin && git merge --ff-only origin/main",
+        )
+        self._seed_state(root_p, test_receipt={"dirty": False, "code_dirty": False, "verified": True, "last_test_cmd": "pytest -v", "mutation_epoch": 7})
+        for idx, cmd in enumerate(allowed_root_git, start=10):
+            res = self._pre("run_command", {"CommandLine": cmd}, base=root_p, invocationNum=idx)
+            self.assertEqual(res["decision"], "allow", f"Root must allow {cmd!r}: {res}")
+        rcpt = self._load_st(root_p)["test_receipt"]
+        self.assertFalse(rcpt["dirty"])
+        self.assertTrue(rcpt["verified"])
+        self.assertEqual(rcpt["mutation_epoch"], 7)
+
+        # 3. Root denials: destructive, force, hook-bypass, interactive, file-discard, URLs, path escapes
+        denied_root_git = (
+            "git worktree",
+            "git worktree list --unknown",
+            'git commit --no-verify -m "bypass"',
+            "git commit --amend",
+            "git branch -D feat/x",
+            "git branch -f feat/x",
+            "git branch -M a b",
+            "git branch -d -m a",
+            "git branch -d",
+            "git branch a b c",
+            "git branch --set-upstream-to=origin/main",
+            "git switch -C feat/x",
+            "git switch -f main",
+            "git switch --force main",
+            "git switch --discard-changes main",
+            "git switch --orphan x",
+            "git switch -m main",
+            "git switch --merge main",
+            "git switch -- main",
+            "git switch -c -bad",
+            "git switch",
+            "git checkout -B feat/x",
+            "git checkout -f main",
+            "git checkout --force main",
+            "git checkout -m main",
+            "git checkout --ours README.md",
+            "git checkout --theirs README.md",
+            "git checkout -p",
+            "git checkout --orphan x",
+            "git checkout -- README.md",
+            "git checkout main -- README.md",
+            "git checkout main README.md",
+            "git checkout README.md",
+            "git merge feat/a",
+            "git merge --no-verify --no-edit feat/a",
+            'git merge -e -m "x" feat/a',
+            "git merge --allow-unrelated-histories --no-edit feat/a",
+            "git merge --abort main",
+            "git merge --ff-only a b",
+            "git cherry-pick -e abc1234",
+            "git cherry-pick --edit abc1234",
+            "git cherry-pick a..b",
+            "git cherry-pick",
+            "git fetch -f",
+            "git fetch --force origin",
+            "git fetch --upload-pack=sh origin",
+            "git fetch https://example.com/repo.git",
+            "git fetch /tmp/repo",
+            "git fetch ext::sh",
+            "git fetch evil_repo",
+            "git fetch origin +main:main",
+            "git pull",
+            "git pull origin main",
+            "git pull --rebase origin main",
+            "git pull --ff-only --rebase origin main",
+            "git pull --ff-only -f origin main",
+            "git pull --ff-only https://example.com/repo.git",
+            "git pull --ff-only evil_repo main",
+            "git restore README.md",
+            "git restore --worktree README.md",
+            "git restore --staged --worktree README.md",
+            "git restore -SW README.md",
+            "git restore --staged",
+            "git restore --staged .",
+            "git restore --staged .agents/.state/orchestrator_state.json",
+            "git restore --staged .agents/hooks.json",
+            "git reset",
+            "git reset HEAD",
+            "git reset HEAD~1",
+            "git reset HEAD~1 -- README.md",
+            "git reset --hard",
+            "git reset --hard HEAD",
+            "git reset --hard -- README.md",
+            "git reset --soft HEAD~1",
+            "git reset --mixed HEAD",
+            "git reset HEAD --",
+            "git reset HEAD -- .",
+            "git reset HEAD -- .agents/.state/orchestrator_state.json",
+            "git reset HEAD -- .agents/plugins/philharmonic_orchestra/scripts/guard/policies.py",
+            "git worktree add -f ../sibling-wt -b feat/x",
+            "git worktree add -B feat/x ../sibling-wt",
+            "git worktree remove -f ../sibling-wt",
+            "git worktree remove --force ../sibling-wt",
+            "git worktree move ../a ../b",
+            "git worktree lock ../a",
+            "git worktree prune --expire=now",
+            "git worktree add . -b feat/x",
+            "git worktree add .. -b feat/x",
+            "git worktree add ../.. -b feat/x",
+            "git worktree add ../../outside -b feat/x",
+            "git worktree add /tmp/wt -b feat/x",
+            "git worktree add /etc/evil -b feat/x",
+            "git worktree add ../sibling-wt/nested -b feat/x",
+            "git worktree add .agents/.state/wt -b feat/x",
+            "git worktree add .agents/plugins/philharmonic_orchestra/wt -b feat/x",
+            "git worktree add ../brain/wt -b feat/x",
+            "git worktree add ../scratch/wt -b feat/x",
+            "git worktree add $WT_DIR -b feat/x",
+            "git worktree remove .",
+            "git worktree remove /tmp/wt",
+            "git -c core.sshCommand=sh fetch origin",
+            "git --git-dir=/tmp/repo checkout main",
+        )
+        for cmd in denied_root_git:
+            res = self._pre("run_command", {"CommandLine": cmd}, base=root_p)
+            self.assertEqual(res["decision"], "deny", f"Root must deny {cmd!r}: {res}")
+
+        # 4. Configured remote validation for fetch & pull --ff-only
+        with tempfile.TemporaryDirectory() as repo_td:
+            td_p = Path(repo_td)
+            (td_p / ".git").mkdir()
+            (td_p / ".git" / "config").write_text('[remote "origin"]\n\turl = https://example.com/repo.git\n', encoding="utf-8")
+            td_base = dict(root_p, workspacePaths=[str(td_p)])
+            self.assertEqual(self._pre("run_command", {"CommandLine": "git fetch origin main", "Cwd": str(td_p)}, base=td_base, invocationNum=200)["decision"], "allow")
+            self.assertEqual(self._pre("run_command", {"CommandLine": "git pull --ff-only origin main", "Cwd": str(td_p)}, base=td_base, invocationNum=201)["decision"], "allow")
+            self.assertEqual(self._pre("run_command", {"CommandLine": "git fetch evil_repo main", "Cwd": str(td_p)}, base=td_base)["decision"], "deny")
+            self.assertEqual(self._pre("run_command", {"CommandLine": "git pull --ff-only evil_repo main", "Cwd": str(td_p)}, base=td_base)["decision"], "deny")
+
+        # 5. RO/scratch subagents and implementers allow git worktree list, but DENY all mutating git
+        subagents = (
+            ("gr-scout", "scout", "flash_lite", None),
+            ("gr-verifier", "verifier", "pro", None),
+            ("gr-reviewer", "reviewer", "pro", None),
+            ("gr-judge", "judge", "pro", None),
+            ("gr-research", "research", "flash", None),
+            ("gr-council", "council", "pro", None),
+            ("gr-impl", "implementer", "flash", ["README.md"]),
+        )
+        sub_denied_mut_git = (
+            "git branch feat/x",
+            "git branch -d feat/x",
+            "git switch main",
+            "git checkout main",
+            "git merge --ff-only main",
+            "git cherry-pick abc1234",
+            "git fetch",
+            "git pull --ff-only",
+            "git restore --staged README.md",
+            "git reset HEAD -- README.md",
+            "git worktree add ../sibling-wt -b feat/x",
+            "git worktree remove ../sibling-wt",
+            "git worktree prune",
+            "git commit --amend --no-edit",
+            "git push origin main",
+        )
+        for cid, tname, model, af in subagents:
+            self._reg_sub(tname, cid, model, payload=root_p, allowed_files=af)
+            for idx, ok_cmd in enumerate(ro_wt_cmds, start=1):
+                res_ok = self._pre("run_command", {"CommandLine": ok_cmd}, cid=cid, base=root_p, invocationNum=idx)
+                self.assertEqual(res_ok["decision"], "allow", f"{tname} must allow {ok_cmd!r}: {res_ok}")
+            for bad_cmd in sub_denied_mut_git:
+                res_bad = self._pre("run_command", {"CommandLine": bad_cmd}, cid=cid, base=root_p)
+                self.assertEqual(res_bad["decision"], "deny", f"{tname} must deny {bad_cmd!r}: {res_bad}")
+
 
 if __name__ == "__main__":
     unittest.main()
