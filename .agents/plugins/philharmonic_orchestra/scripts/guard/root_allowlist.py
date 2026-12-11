@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from guard.ast_guard import _check_test_runner_args, _is_test_command
 from guard.constants import PROJECT_ROOT
-from guard.identity import _allowed_roots, _is_within_allowed_roots
+from guard.identity import _allowed_roots, _is_within_allowed_roots, _resolve_git_common_dir
 from guard.path_guards import (
     _has_shell_path_expansion, _is_allowed_research_scratch_write, _is_guard_plugin_cwd,
     _is_guard_plugin_target, _is_guard_state_target, _is_in_allowed_scratch_dir,
@@ -50,7 +50,7 @@ def _is_safe_git_path(tok: str, eff_dir: str, payload: Dict[str, Any], *, allow_
     if not tok or tok == "-" or tok.startswith(":") or _has_shell_path_expansion(tok):
         return False
     resolved = _resolve_cmd_target(tok, eff_dir)
-    if _is_guard_plugin_target(tok, eff_dir) or _is_guard_plugin_target(resolved, eff_dir):
+    if _is_guard_plugin_target(tok, eff_dir, payload=payload) or _is_guard_plugin_target(resolved, eff_dir, payload=payload):
         return False
     if _is_guard_state_target(tok, payload=payload, cwd=eff_dir) or _is_guard_state_target(resolved, payload=payload, cwd=eff_dir):
         return False
@@ -101,10 +101,19 @@ def _is_safe_git_stage_or_commit(arg_tokens: List[str], cur_dir: str, payload: D
             eff_p = Path(eff_dir).resolve()
             if (eff_p / pos[0]).exists() or (eff_p / f"{pos[0]}.git").exists():
                 return False
-            git_cfg = eff_p / ".git" / "config"
-            if not git_cfg.is_file() and (eff_p == PROJECT_ROOT or PROJECT_ROOT in eff_p.parents):
-                git_cfg = PROJECT_ROOT / ".git" / "config"
-            if git_cfg.is_file():
+            allowed_roots = _allowed_roots(payload)
+            repo_root: Optional[Path] = None
+            for cur in (eff_p, *eff_p.parents):
+                if not any(cur == r or r in cur.parents for r in allowed_roots):
+                    break
+                dot_git = cur / ".git"
+                if dot_git.exists() or dot_git.is_symlink():
+                    repo_root = cur
+                    break
+            if repo_root is not None:
+                common_git = _resolve_git_common_dir(repo_root)
+                if common_git is None or not (git_cfg := common_git / "config").is_file():
+                    return False
                 cfg_txt = git_cfg.read_text(encoding="utf-8", errors="replace")
                 if not re.search(rf'(?m)^\s*\[remote\s+"{re.escape(pos[0])}"\]', cfg_txt):
                     return False
@@ -320,7 +329,7 @@ def _is_safe_scratch_python_script_invocation(
             if _has_nul_or_surrogate_input(tok) or _has_shell_path_expansion(tok) or any(ch in tok for ch in ("$", "`", "{", "*", "?")): return False
             for cand in ([tok, tok.split("=", 1)[1]] if ("=" in tok and not tok.startswith("=")) else [tok]):
                 if not cand: continue
-                if _is_guard_plugin_target(cand, cwd) or _is_guard_state_target(cand, payload=payload, cwd=cwd): return False
+                if _is_guard_plugin_target(cand, cwd, payload=payload) or _is_guard_state_target(cand, payload=payload, cwd=cwd): return False
                 resolved_cand = _resolve_cmd_target(cand, cwd)
                 cand_norm, res_norm = cand.replace("\\", "/"), resolved_cand.replace("\\", "/")
                 under_brain = (

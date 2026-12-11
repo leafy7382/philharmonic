@@ -24,7 +24,7 @@ from guard.identity import (
     _get_subagent_type, _is_known_subagent, _is_root_orchestrator, _is_scout_subagent,
     _load_active_session_state, _mark_subagent_status_in_parent_brain, _normalize_subagent_meta,
     _preclaim_subagent_meta, _read_sibling_snapshot,
-    _record_cohort_outcome_in_parent_brain, _sync_subagents_from_transcript,
+    _record_cohort_outcome_in_parent_brain, _resolved_workspace_paths, _sync_subagents_from_transcript,
     _workspaces_compatible,
 )
 from guard.state_store import (
@@ -145,7 +145,11 @@ def _check_test_tampering_in_edit(tool_name: str, args: Dict[str, Any], payload:
     file_name = Path(target).name
     try:
         raw_p = Path(os.path.expanduser(target))
-        resolved_target = (raw_p if raw_p.is_absolute() else (PROJECT_ROOT / raw_p)).resolve()
+        if raw_p.is_absolute():
+            resolved_target = raw_p.resolve()
+        else:
+            cands = [(rt / raw_p).resolve() for rt in (*_resolved_workspace_paths(payload.get("workspacePaths")), PROJECT_ROOT)]
+            resolved_target = next((c for c in cands if c.exists()), cands[0])
     except (OSError, ValueError):
         return {"decision": "deny", "reason": "[ORCHESTRATOR GUARD] Invalid test path."}
 
@@ -307,7 +311,7 @@ def _current_subagent_meta(payload: Dict[str, Any], state: Dict[str, Any]) -> Di
                     if sibling_state_path.parent == resolved_art:
                         continue
                     sib_data = _read_sibling_snapshot(sibling_state_path)
-                    if not isinstance(sib_data, dict) or not _workspaces_compatible(payload, sib_data):
+                    if not isinstance(sib_data, dict) or not _workspaces_compatible(payload, sib_data, parent_cid=sibling_state_path.parent.name, brain_root=resolved_art.parent):
                         continue
                     sib_subs = sib_data.get("subagents")
                     if isinstance(sib_subs, dict) and isinstance(sib_subs.get(cid), dict):
@@ -543,7 +547,7 @@ def _propagate_receipt_to_parent_brain(
                 sib_subagents = sib_data.get("subagents") or {}
                 root_cid = str(sib_data.get("root_conversation_id") or "").strip().lower()
                 dir_name = sibling_state_path.parent.name.lower()
-                if (bool(cid and cid in sib_subagents) or bool(parent_cid and (root_cid == parent_cid or dir_name == parent_cid))) and _workspaces_compatible(payload, sib_data):
+                if (bool(cid and cid in sib_subagents) or bool(parent_cid and (root_cid == parent_cid or dir_name == parent_cid))) and _workspaces_compatible(payload, sib_data, parent_cid=sibling_state_path.parent.name, brain_root=brain_dir):
                     parent_receipt = _get_test_receipt(sib_data)
                     parent_prev_code = bool(parent_receipt.get("code_dirty", parent_receipt.get("dirty", False)))
                     if require_fresh_research is not None:

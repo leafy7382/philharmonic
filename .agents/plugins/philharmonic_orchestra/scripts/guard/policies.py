@@ -169,7 +169,7 @@ def _shell_plugin_or_sentinel_violation(
     if sentinel in wts:
         if not mentions_state and not refs_state_dir and (
             any(m in cmd_norm or m in cmd for m in _PLUGIN_MARKERS)
-            or any(_is_guard_plugin_target(tok, cwd) for s in iter_subs for tok, is_redir, _ in s.raw_tokens if not is_redir)
+            or any(_is_guard_plugin_target(tok, cwd, payload=payload) for s in iter_subs for tok, is_redir, _ in s.raw_tokens if not is_redir)
         ):
             return "plugin"
         if not mentions_state and not refs_state_dir and any(s.verb == "git" for s in iter_subs) and not any(
@@ -209,8 +209,8 @@ def _shell_guard_or_state_violation(
     cmd_norm, cmd_lower = cmd.replace("\\", "/"), cmd.lower()
     mentions_state = bool(re.search(r"orchestrator_state\S*", cmd) or ("orchestrator" in cmd_lower and ("state.json" in cmd_lower or "state.lock" in cmd_lower)))
     sentinel = _guard_state_sentinel()
-    plugin_wt = any(_is_guard_plugin_target(wt, cwd) for wt in wts)
-    if any(_is_guard_state_target(wt, payload=payload, cwd=cwd) and not _is_guard_plugin_target(wt, cwd) and (wt != sentinel or mentions_state or ".agents/.state" in cmd_norm) for wt in wts):
+    plugin_wt = any(_is_guard_plugin_target(wt, cwd, payload=payload) for wt in wts)
+    if any(_is_guard_state_target(wt, payload=payload, cwd=cwd) and not _is_guard_plugin_target(wt, cwd, payload=payload) and (wt != sentinel or mentions_state or ".agents/.state" in cmd_norm) for wt in wts):
         return "state"
     if any(_has_shell_path_expansion(wt) for wt in wts):
         if any(k in cmd_lower for k in ("state.json", "state.lock", "orchestrator", ".agents", "/brain/")):
@@ -494,7 +494,7 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
             gt = _extract_target_path(tool_name, args)
             if _is_guard_state_target(gt, payload=payload):
                 return {"decision": "deny", "reason": f"[ORCHESTRATOR GUARD] Direct modification of guard state file '{Path(gt).name}' is prohibited."}
-            if gt and _is_guard_plugin_target(gt) and not _exact_impl_plugin_file_allowed(gt, payload, state):
+            if gt and _is_guard_plugin_target(gt, payload=payload) and not _exact_impl_plugin_file_allowed(gt, payload, state):
                 return {"decision": "deny", "reason": f"[ORCHESTRATOR GUARD] Direct modification of guard plugin file '{Path(gt).name}' is prohibited. Delegate to an 'implementer' subagent with the exact file path listed in ALLOWED_FILES."}
         elif tool_name == "run_command":
             from guard.shell_targets import _extract_shell_write_targets

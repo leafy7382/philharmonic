@@ -10,7 +10,7 @@ from typing import Any, Dict, FrozenSet, Iterator, List, NamedTuple, Optional, S
 
 from guard.constants import PROJECT_ROOT, TEST_CMD_START_RE, TRIVIAL_EVAL_CMD_RE, TRIVIAL_TEST_FLAG_RE
 from guard.identity import _resolved_workspace_paths
-from guard.path_guards import _is_guard_plugin_cwd, _is_staging_or_tmp_path, _resolve_cmd_target, _sanitize_decoded_shell_token
+from guard.path_guards import _is_artifact_path, _is_guard_plugin_cwd, _is_staging_or_tmp_path, _resolve_cmd_target, _sanitize_decoded_shell_token
 
 SAFE_XARGS_READONLY_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "wc", "cat", "head", "tail", "ls", "stat", "file", "echo", "printf", "basename", "dirname", "md5sum", "sha256sum", "sha1sum", "cksum", "du", "realpath", "readlink"})
 SAFE_READONLY_SHELL_VERBS = frozenset({"ls", "dir", "vdir", "pwd", "echo", "cat", "tac", "nl", "head", "tail", "wc", "grep", "egrep", "fgrep", "zgrep", "stat", "file", "basename", "dirname", "realpath", "readlink", "md5sum", "sha1sum", "sha256sum", "sha512sum", "cksum", "sum", "du", "df", "id", "whoami", "uname", "date", "which", "type", "true", "false", ":", "cut", "tr", "paste", "comm", "diff", "cmp", "rev", "fold", "fmt", "expand", "unexpand", "column", "strings", "od", "hexdump", "jq", "sleep", "printenv", "hostname", "uptime", "nproc", "getconf", "seq", "expr"})
@@ -1129,7 +1129,10 @@ def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str
         if d and not _is_trivial_eval_command(d) and not _is_unsafe_eval_command(d)
     ]
     if not declared: return False
-    matched_eval, cur_eval_dir, idx = False, str(PROJECT_ROOT.resolve()), 0
+    safe_payload = payload if isinstance(payload, dict) else {}
+    ws_roots = _resolved_workspace_paths(safe_payload.get("workspacePaths"))
+    eval_roots = [PROJECT_ROOT.resolve(), *ws_roots]
+    matched_eval, cur_eval_dir, idx = False, str(eval_roots[0]), 0
     while idx < len(subs):
         s = subs[idx]
         if any(_is_dangerous_env_assignment(f"{k}{'+=' if is_app else '='}{v}") for k, is_app, v in s.env_assigns): return False
@@ -1153,9 +1156,13 @@ def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str
             continue
         sub_for_stripped = s if not s.env_assigns else None
         next_dir, is_cd, cd_unv = _advance_effective_cwd(stripped, cur_eval_dir, parsed_sub=sub_for_stripped)
-        if is_cd and not cd_unv and ((nd := Path(next_dir).resolve()) == (pr := PROJECT_ROOT.resolve()) or pr in nd.parents) and not _is_staging_or_tmp_path(str(nd), {}) and not _is_guard_plugin_cwd(str(nd)):
-            cur_eval_dir = str(nd)
-            idx += 1
-            continue
+        if is_cd and not cd_unv:
+            nd = Path(next_dir).resolve()
+            in_ws = any(nd == r or r in nd.parents for r in ws_roots if r != Path("/tmp").resolve())
+            ok_stage = (not _is_artifact_path(str(nd), safe_payload) and "brain" not in nd.parts and "scratch" not in nd.parts) if in_ws else (not _is_staging_or_tmp_path(str(nd), safe_payload))
+            if any(nd == r or r in nd.parents for r in eval_roots) and ok_stage and not _is_guard_plugin_cwd(str(nd)):
+                cur_eval_dir = str(nd)
+                idx += 1
+                continue
         return False
     return matched_eval

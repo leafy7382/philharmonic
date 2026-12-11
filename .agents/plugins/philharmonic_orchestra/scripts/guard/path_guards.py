@@ -78,9 +78,10 @@ def _get_subagent_allowed_files(payload: Dict[str, Any], state: Dict[str, Any]) 
     if isinstance(sub_info, dict) and isinstance(sub_info.get("allowed_files"), list):
         return list(sub_info["allowed_files"])
     if cid:
-        for sib_dir, sib_data in _sibling_brain_entries(payload)[2]:
+        _, brain_dir, sib_entries = _sibling_brain_entries(payload)
+        for sib_dir, sib_data in sib_entries:
             sib_subs = sib_data.get("subagents") or {}
-            sib_entry = sib_subs.get(cid) if _workspaces_compatible(payload, sib_data) and isinstance(sib_subs, dict) else None
+            sib_entry = sib_subs.get(cid) if _workspaces_compatible(payload, sib_data, parent_cid=sib_dir.name, brain_root=brain_dir) and isinstance(sib_subs, dict) else None
             if isinstance(sib_entry, dict) and isinstance(sib_entry.get("allowed_files"), list):
                 updated_meta = _normalize_subagent_meta(sib_entry)
                 updated_meta["parent_conversation_id"] = sib_data.get("root_conversation_id") or sib_dir.name
@@ -96,12 +97,12 @@ def _is_target_in_allowed_files(target: str, allowed_files: List[str], workspace
     """Return True if target matches any file, directory, or simple glob in allowed_files."""
     if not allowed_files or not target or _has_nul_or_surr(target) or _has_shell_path_expansion(target):
         return False
+    search_roots = list(dict.fromkeys([PROJECT_ROOT, *_resolved_workspace_paths(workspace_paths)]))
     try:
         raw_target = Path(os.path.expanduser(target))
-        target_path = (raw_target if raw_target.is_absolute() else (PROJECT_ROOT / raw_target)).resolve()
+        target_paths = [raw_target.resolve()] if raw_target.is_absolute() else [(rt / raw_target).resolve() for rt in search_roots]
     except (OSError, ValueError):
         return False
-    search_roots = [PROJECT_ROOT, *_resolved_workspace_paths(workspace_paths)]
     for raw_entry in allowed_files:
         if not (entry := str(raw_entry).strip().strip("`'\"")) or entry.upper() == "NONE":
             continue
@@ -111,7 +112,7 @@ def _is_target_in_allowed_files(target: str, allowed_files: List[str], workspace
         except (OSError, ValueError):
             continue
         is_glob = any(ch in entry for ch in ("*", "?", "["))
-        if any(target_path == ep or ep in target_path.parents or (is_glob and _safe_fnmatchcase(str(target_path), str(ep))) for ep in entry_paths):
+        if any(tp == ep or ep in tp.parents or (is_glob and _safe_fnmatchcase(str(tp), str(ep))) for tp in target_paths for ep in entry_paths):
             return True
     return False
 
@@ -214,7 +215,7 @@ def _is_safe_plugin_cache_rm_target(target: str, cwd: str, payload: Dict[str, An
         if os.path.islink(raw_path):
             return False
         r = _guard_roots(payload)
-        plugin_roots = tuple(dict.fromkeys((r["plugin_dir"], r["script_plugin_dir"])))
+        plugin_roots = tuple(dict.fromkeys((r["plugin_dir"], r["script_plugin_dir"], *r["ws_plugin_dirs"])))
         cur = Path(raw_path)
         while cur != cur.parent:
             cur_real = Path(os.path.realpath(str(cur)))
@@ -469,12 +470,17 @@ def _guard_roots(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             brain_dir = resolved_art.parent if resolved_art.parent.name == "brain" else None
         except (OSError, ValueError):
             resolved_art = None
+    ws_agents = tuple(dict.fromkeys((ws / ".agents").resolve() for ws in _resolved_workspace_paths((payload or {}).get("workspacePaths"))))
+    ws_plugins = tuple(dict.fromkeys((a / "plugins").resolve() for a in ws_agents))
     return {
         "proj_root": proj_root, "agents_dir": agents_dir, "plugins_dir": plugins_dir,
         "plugin_dir": (plugins_dir / "philharmonic_orchestra").resolve(),
         "hooks_json": (agents_dir / "hooks.json").resolve(), "fallback_state": (agents_dir / ".state").resolve(),
         "script_dir": script_dir, "script_plugin_dir": script_dir.parent.resolve(),
         "resolved_art": resolved_art, "brain_dir": brain_dir,
+        "ws_agents": ws_agents, "ws_plugins": ws_plugins,
+        "ws_plugin_dirs": tuple(dict.fromkeys((p / "philharmonic_orchestra").resolve() for p in ws_plugins)),
+        "ws_hooks_files": tuple(dict.fromkeys((a / "hooks.json").resolve() for a in ws_agents)),
     }
 
 
@@ -482,14 +488,14 @@ def _has_fail_closed_glob_syntax(target: str) -> bool:
     return _has_nul_or_surr(target) or "[:" in target or "{" in target or "}" in target
 
 
-def _is_guard_plugin_target(target: str, cwd: Optional[str] = None) -> bool:
+def _is_guard_plugin_target(target: str, cwd: Optional[str] = None, payload: Optional[Dict[str, Any]] = None) -> bool:
     """Return True if target overlaps the philharmonic_orchestra plugin dir, SCRIPT_DIR, .agents/plugins, or .agents/hooks.json."""
     if not target:
         return False
     if _has_fail_closed_glob_syntax(target):
         return True
     try:
-        r = _guard_roots()
+        r = _guard_roots(payload)
         base_res = Path(os.path.expanduser(cwd)).resolve() if cwd else r["proj_root"]
         res_cand, norm_res_base = _resolve_with_fallback(target, base_res)
         lex_proj = Path(os.path.normpath(str(PROJECT_ROOT)))
@@ -503,9 +509,9 @@ def _is_guard_plugin_target(target: str, cwd: Optional[str] = None) -> bool:
         return True
     lex_agents, lex_script = lex_proj / ".agents", Path(os.path.normpath(str(SCRIPT_DIR)))
     lex_plugins = lex_agents / "plugins"
-    desc_roots = tuple(dict.fromkeys((r["plugin_dir"], r["script_dir"], r["script_plugin_dir"], lex_plugins / "philharmonic_orchestra", lex_script, lex_script.parent)))
-    file_roots = tuple(dict.fromkeys((r["hooks_json"], lex_agents / "hooks.json")))
-    exact_roots = tuple(dict.fromkeys((r["plugins_dir"], r["agents_dir"], lex_plugins, lex_agents)))
+    desc_roots = tuple(dict.fromkeys((r["plugin_dir"], r["script_dir"], r["script_plugin_dir"], lex_plugins / "philharmonic_orchestra", lex_script, lex_script.parent, *r["ws_plugin_dirs"])))
+    file_roots = tuple(dict.fromkeys((r["hooks_json"], lex_agents / "hooks.json", *r["ws_hooks_files"])))
+    exact_roots = tuple(dict.fromkeys((r["plugins_dir"], r["agents_dir"], lex_plugins, lex_agents, *r["ws_plugins"], *r["ws_agents"])))
     cands = tuple(dict.fromkeys((res_cand, norm_res_base, res_lex_base, norm_cand)))
     if any(cand == rt or rt in cand.parents for cand in cands for rt in (*desc_roots, *file_roots)) or any(cand in exact_roots for cand in cands):
         return True
@@ -600,11 +606,11 @@ def _target_is_ancestor_of_protected_guard(target: str, cwd: str, payload: Optio
         r = _guard_roots(payload)
     except (OSError, ValueError):
         return True
-    protected_roots = [rt for rt in (r["agents_dir"], r["fallback_state"], r["plugin_dir"], r["hooks_json"], r["script_dir"], r["script_plugin_dir"], r["resolved_art"], r["brain_dir"]) if rt is not None]
+    protected_roots = [rt for rt in (r["agents_dir"], r["fallback_state"], r["plugin_dir"], r["hooks_json"], r["script_dir"], r["script_plugin_dir"], r["resolved_art"], r["brain_dir"], *r["ws_plugin_dirs"], *r["ws_hooks_files"]) if rt is not None]
     if _is_safe_plugin_cache_rm_target(target, cwd, payload or {}):
         return False
     resolved_target = _resolve_cmd_target(target, cwd)
-    if _is_guard_plugin_target(target, cwd) or _is_guard_plugin_target(resolved_target, cwd) or _is_guard_state_target(target, payload=payload, cwd=cwd) or _is_guard_state_target(resolved_target, payload=payload, cwd=cwd):
+    if _is_guard_plugin_target(target, cwd, payload=payload) or _is_guard_plugin_target(resolved_target, cwd, payload=payload) or _is_guard_state_target(target, payload=payload, cwd=cwd) or _is_guard_state_target(resolved_target, payload=payload, cwd=cwd):
         return True
     if any(ch in target for ch in ("*", "?", "[")):
         parts = Path(target.replace("\\", "/")).parts

@@ -5892,6 +5892,261 @@ class TestOrchestratorGuard(unittest.TestCase):
             self.assertIn("native read-only sandbox", doc_text)
             self.assertIn("VERDICT:", doc_text)
 
+    def test_worktree_self_hosting_and_linked_worktree_compat(self) -> None:
+        from unittest import mock
+        import guard.ast_guard as guard_ast
+        import guard.identity as guard_identity
+        import guard.path_guards as guard_pg
+        import guard.shell_tokens as guard_st
+        import guard.subagent_policy as guard_sp
+
+        base_tmp = Path(self.temp_dir.name)
+
+        # 1. _is_subagent_worktree_path distinguishes root checkout under /worktrees/ from genuine subagent worktrees
+        app_root = base_tmp / "app_selfhost"
+        parent_cid = "11111111-1111-1111-1111-111111111111"
+        child_cid = "22222222-2222-2222-2222-222222222222"
+        selfhost_repo = app_root / "worktrees" / parent_cid / "philharmonic"
+        selfhost_repo.mkdir(parents=True, exist_ok=True)
+        root_brain = app_root / "brain" / parent_cid
+        child_brain = app_root / "brain" / child_cid
+        other_brain = base_tmp / "other_app" / "brain" / "root-999999"
+        for d in (root_brain, child_brain, other_brain):
+            d.mkdir(parents=True, exist_ok=True)
+
+        with mock.patch.object(guard_identity, "PROJECT_ROOT", selfhost_repo):
+            self.assertFalse(guard_identity._is_subagent_worktree_path(base_tmp / "normal_repo", {"artifactDirectoryPath": str(root_brain)}))
+            self.assertFalse(guard_identity._is_subagent_worktree_path(selfhost_repo, {"artifactDirectoryPath": str(root_brain)}))
+            self.assertFalse(guard_identity._is_subagent_worktree_path(selfhost_repo, {"artifactDirectoryPath": str(other_brain)}))
+            self.assertTrue(guard_identity._is_subagent_worktree_path(selfhost_repo, {"artifactDirectoryPath": str(child_brain)}))
+            distinct_wt = app_root / "worktrees" / parent_cid / "other-branch"
+            distinct_wt.mkdir(parents=True, exist_ok=True)
+            self.assertTrue(guard_identity._is_subagent_worktree_path(distinct_wt, {"artifactDirectoryPath": str(root_brain)}))
+
+            root_self_p = {
+                "conversationId": parent_cid,
+                "workspacePaths": [str(selfhost_repo)],
+                "artifactDirectoryPath": str(root_brain),
+                "lastUserInput": "Check repo status",
+            }
+            self.assertFalse(guard_identity._is_known_subagent(root_self_p, {}))
+
+        # 2. Linked git worktree (.git file + commondir) push allowlist + workspace compatibility
+        git_app = base_tmp / "git_wt_app"
+        main_repo = git_app / "main_repo"
+        linked_wt = git_app / "worktrees" / "parent-linked-111" / "wt1"
+        (main_repo / ".git" / "worktrees" / "wt1").mkdir(parents=True, exist_ok=True)
+        (main_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://example.com/repo.git\n', encoding="utf-8")
+        (main_repo / ".git" / "worktrees" / "wt1" / "commondir").write_text("../..\n", encoding="utf-8")
+        (linked_wt / "tests").mkdir(parents=True, exist_ok=True)
+        (linked_wt / ".git").write_text(f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt1'}\n", encoding="utf-8")
+
+        self.assertEqual(guard_identity._resolve_git_common_dir(linked_wt), (main_repo / ".git").resolve())
+        self.assertEqual(guard_identity._resolve_git_common_dir(main_repo), (main_repo / ".git").resolve())
+        self.assertIsNone(guard_identity._resolve_git_common_dir(base_tmp / "missing_repo"))
+
+        wt_root_p = self._brain_payload("root-linked-wt", root="git_wt_app/brain", workspacePaths=[str(linked_wt)], lastUserInput="/philharmonic linked push")
+        orchestrator_guard._cli_activate(wt_root_p)
+        self.assertEqual(self._pre("run_command", {"CommandLine": "git push origin main", "Cwd": str(linked_wt)}, base=wt_root_p, invocationNum=1)["decision"], "allow")
+        self.assertEqual(self._pre("run_command", {"CommandLine": "git push origin main", "Cwd": str(linked_wt / "tests")}, base=wt_root_p, invocationNum=2)["decision"], "allow")
+        self.assertEqual(self._pre("run_command", {"CommandLine": "git push evil_repo main", "Cwd": str(linked_wt)}, base=wt_root_p)["decision"], "deny")
+        self.assertEqual(self._pre("run_command", {"CommandLine": "git push evil_repo main", "Cwd": str(linked_wt / "tests")}, base=wt_root_p)["decision"], "deny")
+
+        # Unrelated repo with different .git commondir must NOT be compatible
+        other_repo = git_app / "unrelated_repo"
+        (other_repo / ".git").mkdir(parents=True, exist_ok=True)
+        self.assertTrue(guard_identity._workspaces_compatible({"workspacePaths": [str(linked_wt)]}, {"workspace_roots": [str(main_repo)]}))
+        self.assertFalse(guard_identity._workspaces_compatible({"workspacePaths": [str(linked_wt)]}, {"workspace_roots": [str(other_repo)]}))
+
+        # 3. Workspace='branch' implementer (both linked git worktree AND synthetic parent_cid worktree):
+        #    binds self_subagent_meta, allows exact ALLOWED_FILES plugin edit, denies unlisted plugin edit,
+        #    propagates receipts to parent brain, and rejects cross-session claiming.
+        for label, use_git in (("linked", True), ("synthetic", False)):
+            wt_env = base_tmp / f"env_{label}"
+            p_cid = f"parent-{label}-111111"
+            o_cid = f"other-{label}-999999"
+            c_cid = f"child-{label}-222222"
+            p_brain = wt_env / "brain" / p_cid
+            o_brain = wt_env / "brain" / o_cid
+            c_brain = wt_env / "brain" / c_cid
+            wt_dir = wt_env / "worktrees" / p_cid / "impl-branch"
+            repo_dir = wt_env / "repo"
+            for d in (p_brain, o_brain, c_brain, wt_dir / ".agents" / "plugins" / "philharmonic_orchestra" / "scripts" / "guard", wt_dir / "tests", repo_dir):
+                d.mkdir(parents=True, exist_ok=True)
+            if use_git:
+                (repo_dir / ".git" / "worktrees" / "impl-branch").mkdir(parents=True, exist_ok=True)
+                (repo_dir / ".git" / "worktrees" / "impl-branch" / "commondir").write_text("../..\n", encoding="utf-8")
+                (wt_dir / ".git").write_text(f"gitdir: {repo_dir / '.git' / 'worktrees' / 'impl-branch'}\n", encoding="utf-8")
+                (other_repo / ".git").mkdir(parents=True, exist_ok=True)
+                other_ws = str(other_repo)
+            else:
+                other_ws = str(wt_env / "unrelated_repo")
+                Path(other_ws).mkdir(parents=True, exist_ok=True)
+
+            target_rel = ".agents/plugins/philharmonic_orchestra/scripts/guard/identity.py"
+            unlisted_rel = ".agents/plugins/philharmonic_orchestra/scripts/guard/policies.py"
+            allowed_plugin_file = wt_dir / target_rel
+            unlisted_plugin_file = wt_dir / unlisted_rel
+            wt_hooks = wt_dir / ".agents" / "hooks.json"
+            allowed_plugin_file.write_text("# impl target\n", encoding="utf-8")
+            unlisted_plugin_file.write_text("# unlisted\n", encoding="utf-8")
+            wt_hooks.write_text("{}\n", encoding="utf-8")
+
+            p_payload = self._brain_payload(p_cid, root=f"env_{label}/brain", workspacePaths=[str(repo_dir)], lastUserInput="/philharmonic worktree impl")
+            o_payload = self._brain_payload(o_cid, root=f"env_{label}/brain", workspacePaths=[other_ws], lastUserInput="/philharmonic unrelated")
+            orchestrator_guard._cli_activate(p_payload)
+            orchestrator_guard._cli_activate(o_payload)
+            orchestrator_guard.handle_pre_invocation(p_payload)
+            orchestrator_guard.handle_pre_invocation(o_payload)
+
+            self._reg_sub("implementer", c_cid, "flash", payload=p_payload, workspace="branch", allowed_files=[target_rel], status="active")
+            self._reg_sub("scout", f"scout-{label}", "flash_lite", payload=p_payload, workspace="branch", status="active")
+
+            # Unrelated sibling brain must NOT match via _workspaces_compatible
+            self.assertFalse(guard_identity._workspaces_compatible({"workspacePaths": [str(wt_dir)]}, self._load_st(o_payload), parent_cid=o_cid, brain_root=wt_env / "brain"))
+
+            c_payload = {
+                "conversationId": c_cid,
+                "workspacePaths": [str(wt_dir)],
+                "artifactDirectoryPath": str(c_brain),
+                "modelName": "gemini-3-flash",
+                "invocationNum": 1,
+                "executionNum": 1,
+                "isSubagent": True,
+            }
+            orchestrator_guard.handle_pre_invocation(c_payload)
+            c_state = self._load_st(c_payload)
+            self.assertEqual(c_state.get("self_subagent_meta", {}).get("parent_conversation_id"), p_cid)
+            self.assertTrue(guard_pg._is_guard_plugin_target(str(allowed_plugin_file), payload=c_payload))
+            self.assertTrue(guard_pg._is_guard_plugin_target(str(wt_hooks), payload=c_payload))
+
+            # Implementer may edit exact ALLOWED_FILES plugin file inside worktree, but NOT unlisted plugin file or hooks.json
+            self.assertEqual(self._pre("edit_file", {"Path": str(allowed_plugin_file), "Target": "# impl", "Replacement": "# ok"}, call_id=f"wt_ok_{label}", base=c_payload)["decision"], "allow")
+            self.assertEqual(self._pre("edit_file", {"Path": str(unlisted_plugin_file), "Target": "# unlisted", "Replacement": "# bad"}, call_id=f"wt_bad_{label}", base=c_payload)["decision"], "deny")
+            self.assertEqual(self._pre("write_file", {"Path": str(wt_hooks), "Content": "{}"}, call_id=f"wt_hooks_{label}", base=c_payload)["decision"], "deny")
+            # Root & scout must be denied editing worktree plugin files
+            self.assertEqual(self._pre("edit_file", {"Path": str(allowed_plugin_file), "Target": "# impl", "Replacement": "# root"}, base=dict(p_payload, workspacePaths=[str(wt_dir)]))["decision"], "deny")
+            scout_p = self._brain_payload(f"scout-{label}", root=f"env_{label}/brain", workspacePaths=[str(wt_dir)], isSubagent=True)
+            self.assertEqual(self._pre("edit_file", {"Path": str(allowed_plugin_file), "Target": "# impl", "Replacement": "# scout"}, base=scout_p)["decision"], "deny")
+
+            # Post-tool mutation + test run propagates receipts back to parent brain, NOT unrelated brain
+            self._post("edit_file", {"Path": str(allowed_plugin_file), "Target": "# impl", "Replacement": "# ok"}, call_id=f"wt_ok_{label}", base=c_payload)
+            self.assertTrue(self._load_st(p_payload)["test_receipt"]["dirty"])
+            self.assertFalse(self._load_st(o_payload).get("test_receipt", {}).get("dirty", False))
+            with mock.patch.object(guard_pg, "_is_tmp_path", return_value=False), mock.patch.object(guard_ast, "_is_staging_test_path", return_value=False):
+                self._post("run_command", {"CommandLine": "python3 -m unittest discover -s tests", "Cwd": str(wt_dir)}, exit_code=0, call_id=f"wt_test_{label}", base=c_payload)
+            self.assertFalse(self._load_st(p_payload)["test_receipt"]["dirty"])
+            self.assertTrue(self._load_st(p_payload)["test_receipt"]["verified"])
+
+        # 4. Worktree path resolution for EVAL_CMD cd, SPEC_FILE, and relative test-tampering check
+        eval_wt = base_tmp / "eval_wt"
+        (eval_wt / "sub").mkdir(parents=True, exist_ok=True)
+        (eval_wt / "tests").mkdir(parents=True, exist_ok=True)
+        (eval_wt / "tests" / "test_wt_sample.py").write_text("def test_a():\n    assert x == 1\n", encoding="utf-8")
+        (eval_wt / "spec_wt.md").write_text("# Spec\n## SIGNATURES\nx\n## PITFALLS\ny\n## VERIFICATION\nz\n", encoding="utf-8")
+        eval_pl = {"workspacePaths": [str(eval_wt)], "artifactDirectoryPath": str(base_tmp / "eval_brain" / "c1")}
+        self.assertTrue(guard_st._is_declared_eval_command(f"cd {eval_wt / 'sub'} && python3 bench.py", {"active_eval_cmd": "python3 bench.py"}, eval_pl))
+        self.assertFalse(guard_st._is_declared_eval_command("cd /tmp && python3 bench.py", {"active_eval_cmd": "python3 bench.py"}, eval_pl))
+        spec_res, spec_err = guard_sp._validate_spec_file_header("SPEC_FILE: spec_wt.md\n1. Go.", "implementer", eval_pl["workspacePaths"])
+        self.assertIsNone(spec_err)
+        self.assertEqual(Path(spec_res or ""), (eval_wt / "spec_wt.md").resolve())
+        wt_tamper_p = self._brain_payload("wt-tamper", workspacePaths=[str(eval_wt)])
+        orchestrator_guard._cli_activate(wt_tamper_p)
+        tamper_res = orchestrator_guard.handle_pre_tool(
+            dict(wt_tamper_p, toolCall={"name": "edit_file", "args": {"Path": "tests/test_wt_sample.py", "Target": "assert x == 1", "Replacement": "assert True"}})
+        )
+        self.assertEqual(tamper_res["decision"], "deny")
+        self.assertIn("Test tampering blocked", tamper_res["reason"])
+
+    def test_worktree_security_hardening(self) -> None:
+        from unittest import mock
+        import guard.identity as guard_identity
+
+        base_tmp = Path(self.temp_dir.name)
+
+        # 1. Fail-closed git push for malformed / missing-target / staging-or-tmp-escaping .git files & missing config,
+        #    plus subdirectory walk-up inside linked worktrees when workspacePaths is an ancestor worktrees dir.
+        sec_app = base_tmp / "git_sec_app"
+        wt_parent_dir = sec_app / "worktrees" / "parent-sec-111"
+        good_wt = wt_parent_dir / "good_wt"
+        good_sub = good_wt / "pkg" / "deep"
+        main_repo = sec_app / "main_repo"
+        (main_repo / ".git" / "worktrees" / "good_wt").mkdir(parents=True, exist_ok=True)
+        (main_repo / ".git" / "worktrees" / "good_wt" / "commondir").write_text("../..\n", encoding="utf-8")
+        (main_repo / ".git" / "config").write_text('[remote "origin"]\n\turl = https://example.com/repo.git\n', encoding="utf-8")
+        good_sub.mkdir(parents=True, exist_ok=True)
+        (good_wt / ".git").write_text(f"gitdir: {main_repo / '.git' / 'worktrees' / 'good_wt'}\n", encoding="utf-8")
+
+        sec_root_p = self._brain_payload("root-sec-push", root="git_sec_app/brain", workspacePaths=[str(wt_parent_dir)], lastUserInput="/philharmonic sec push")
+        orchestrator_guard._cli_activate(sec_root_p)
+        self.assertEqual(self._pre("run_command", {"CommandLine": "git push origin main", "Cwd": str(good_sub)}, base=sec_root_p, invocationNum=1)["decision"], "allow")
+        self.assertEqual(self._pre("run_command", {"CommandLine": "git push evil_repo main", "Cwd": str(good_sub)}, base=sec_root_p)["decision"], "deny")
+
+        # Missing common_git/config must fail closed even for origin
+        (main_repo / ".git" / "config").unlink()
+        self.assertEqual(self._pre("run_command", {"CommandLine": "git push origin main", "Cwd": str(good_sub)}, base=sec_root_p)["decision"], "deny")
+
+        # Malformed, missing-target, NUL-byte, and staging-escaping gitdir targets must fail closed
+        evil_staging_git = sec_app / "brain" / "evil_git"
+        evil_staging_git.mkdir(parents=True, exist_ok=True)
+        (evil_staging_git / "config").write_text('[remote "evil_repo"]\n\turl = https://evil.example/repo.git\n', encoding="utf-8")
+        bad_wt = wt_parent_dir / "bad_wt"
+        bad_sub = bad_wt / "sub"
+        bad_sub.mkdir(parents=True, exist_ok=True)
+        for bad_content in (
+            "not-a-gitdir-line\n",
+            f"gitdir: {sec_app / 'nonexistent_gitdir'}\n",
+            f"gitdir: {evil_staging_git}\n",
+            f"gitdir: {evil_staging_git}\x00\n",
+        ):
+            (bad_wt / ".git").write_text(bad_content, encoding="utf-8")
+            self.assertIsNone(guard_identity._resolve_git_common_dir(bad_wt))
+            self.assertEqual(self._pre("run_command", {"CommandLine": "git push evil_repo main", "Cwd": str(bad_wt)}, base=sec_root_p)["decision"], "deny")
+            self.assertEqual(self._pre("run_command", {"CommandLine": "git push evil_repo main", "Cwd": str(bad_sub)}, base=sec_root_p)["decision"], "deny")
+
+        # Escaping into /tmp when repo_dir itself is NOT inside /tmp must be rejected
+        tmp_evil_git = base_tmp / "tmp_evil_git"
+        tmp_evil_git.mkdir(parents=True, exist_ok=True)
+        non_tmp_repo = Path("/non_tmp_host/worktrees/cid-a/wt")
+        non_tmp_dot_git = non_tmp_repo / ".git"
+        orig_is_file, orig_is_dir, orig_is_sym, orig_read_text = Path.is_file, Path.is_dir, Path.is_symlink, Path.read_text
+        with (
+            mock.patch.object(Path, "is_dir", lambda s: False if s == non_tmp_dot_git else orig_is_dir(s)),
+            mock.patch.object(Path, "is_file", lambda s: True if s == non_tmp_dot_git else orig_is_file(s)),
+            mock.patch.object(Path, "is_symlink", lambda s: False if s == non_tmp_dot_git else orig_is_sym(s)),
+            mock.patch.object(Path, "read_text", lambda s, *a, **kw: f"gitdir: {tmp_evil_git}\n" if s == non_tmp_dot_git else orig_read_text(s, *a, **kw)),
+        ):
+            self.assertIsNone(guard_identity._resolve_git_common_dir(non_tmp_repo))
+
+        # 2. Dual-/worktrees/ session isolation: distinct /worktrees/<cid-A> vs /worktrees/<cid-B> cannot match or claim sibling metadata
+        dual_app = base_tmp / "dual_wt_app"
+        cid_a, cid_b = "aaaaaaaa-1111-1111-1111-111111111111", "bbbbbbbb-2222-2222-2222-222222222222"
+        wt_a = dual_app / "worktrees" / cid_a / "sub-1"
+        wt_a_sib = dual_app / "worktrees" / cid_a / "sub-other"
+        wt_b = dual_app / "worktrees" / cid_b / "sub-2"
+        for d in (wt_a, wt_a_sib, wt_b, dual_app / "brain" / cid_a, dual_app / "brain" / cid_b, dual_app / "brain" / "child-a-33333333"):
+            d.mkdir(parents=True, exist_ok=True)
+
+        self.assertFalse(guard_identity._workspaces_compatible({"workspacePaths": [str(wt_a)]}, {"workspace_roots": [str(wt_b)]}))
+        self.assertTrue(guard_identity._workspaces_compatible({"workspacePaths": [str(wt_a)]}, {"workspace_roots": [str(wt_a_sib)]}))
+        self.assertFalse(guard_identity._workspaces_compatible({"workspacePaths": [str(wt_a)]}, {"workspace_roots": [str(wt_a_sib)]}, parent_cid=cid_b))
+
+        p_b = self._brain_payload(cid_b, root="dual_wt_app/brain", workspacePaths=[str(wt_b)], lastUserInput="/philharmonic session b")
+        orchestrator_guard._cli_activate(p_b)
+        orchestrator_guard.handle_pre_invocation(p_b)
+        self._seed_state(p_b, pending_spawns=[{"type": "implementer", "role": "B Impl", "model": "flash", "workspace": "branch", "allowed_files": ["src/b.py"], "status": "active"}])
+
+        child_a_p = {
+            "conversationId": "child-a-33333333",
+            "workspacePaths": [str(wt_a)],
+            "artifactDirectoryPath": str(dual_app / "brain" / "child-a-33333333"),
+            "modelName": "gemini-3-flash",
+            "isSubagent": True,
+        }
+        self.assertIsNone(guard_identity._claim_sibling_subagent(child_a_p, "child-a-33333333", True))
+        orchestrator_guard.handle_pre_invocation(child_a_p)
+        self.assertNotIn("self_subagent_meta", self._load_st(child_a_p))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,8 +22,8 @@ from guard.state_store import (
 def _resolved_workspace_paths(raw_wps: Any) -> List[Path]:
     """Resolve valid string entries from a workspacePaths list/tuple."""
     out: List[Path] = []
-    for wp in (raw_wps if isinstance(raw_wps, (list, tuple)) else ()):
-        if isinstance(wp, str) and wp:
+    for wp in (raw_wps if isinstance(raw_wps, (list, tuple, set)) else ()):
+        if isinstance(wp, (str, Path)) and str(wp):
             try:
                 out.append(Path(wp).resolve())
             except (OSError, ValueError):
@@ -188,17 +188,113 @@ def _normalize_subagent_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
     return normalized
 
 
-def _workspaces_compatible(caller_payload: Dict[str, Any], sib_data: Dict[str, Any]) -> bool:
+def _resolve_git_common_dir(repo_dir: Path) -> Optional[Path]:
+    """Return resolved common .git directory for repo_dir (handling linked worktree .git files), or None."""
+    try:
+        tmp_root = Path("/tmp").resolve()
+        res_repo = repo_dir.resolve()
+        repo_in_tmp = res_repo == tmp_root or tmp_root in res_repo.parents
+        repo_in_stg = any(part.lower() in {"brain", "scratch"} for part in res_repo.parts)
+
+        def _escaping_target(p: Path) -> bool:
+            in_tmp = p == tmp_root or tmp_root in p.parents
+            in_stg = any(part.lower() in {"brain", "scratch"} for part in p.parts)
+            return (in_tmp and not repo_in_tmp) or (in_stg and not repo_in_stg)
+
+        def _clean_line(text: str) -> Optional[str]:
+            if "\x00" in text or any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+                return None
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            return lines[0] if len(lines) == 1 else None
+
+        dot_git = res_repo / ".git"
+        if dot_git.is_dir():
+            res_dg = dot_git.resolve()
+            return None if _escaping_target(res_dg) else res_dg
+        if not dot_git.is_file() or (dot_git.is_symlink() and _escaping_target(dot_git.resolve())):
+            return None
+        first = _clean_line(dot_git.read_text(encoding="utf-8", errors="replace"))
+        if not first or not first.lower().startswith("gitdir:") or not (raw_gd := first.split(":", 1)[1].strip()):
+            return None
+        gitdir = (Path(raw_gd) if Path(raw_gd).is_absolute() else (res_repo / raw_gd)).resolve()
+        if not gitdir.is_dir() or _escaping_target(gitdir):
+            return None
+        cfile = gitdir / "commondir"
+        if not cfile.exists() and not cfile.is_symlink():
+            return gitdir
+        if not cfile.is_file() or (cfile.is_symlink() and _escaping_target(cfile.resolve())):
+            return None
+        if not (raw_cd := _clean_line(cfile.read_text(encoding="utf-8", errors="replace"))):
+            return None
+        common = (Path(raw_cd) if Path(raw_cd).is_absolute() else (gitdir / raw_cd)).resolve()
+        return common if common.is_dir() and not _escaping_target(common) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _is_subagent_worktree_path(ws_path: Path, payload: Dict[str, Any]) -> bool:
+    """Return True if ws_path is a subagent worktree rather than a root repo checkout under /worktrees/."""
+    try:
+        res_ws, res_proj = ws_path.resolve(), PROJECT_ROOT.resolve()
+    except (OSError, ValueError):
+        return False
+    if "/worktrees/" not in str(ws_path).replace("\\", "/").lower() and "/worktrees/" not in str(res_ws).replace("\\", "/").lower():
+        return False
+    if res_ws != res_proj:
+        return True
+    resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
+    if resolved_art is None or brain_dir is None:
+        return False
+    try:
+        rel_parts = res_ws.relative_to((brain_dir.parent / "worktrees").resolve()).parts
+        return bool(rel_parts) and rel_parts[0].lower() != resolved_art.name.lower()
+    except (OSError, ValueError):
+        return False
+
+
+def _worktree_session_info(p: Path) -> Optional[Tuple[Tuple[str, ...], str]]:
+    """Return (worktrees_prefix_parts, session_segment_lower) if p is inside .../worktrees/<session>/..."""
+    for i, seg in enumerate(p.parts[:-1]):
+        if seg.lower() == "worktrees":
+            return tuple(s.lower() for s in p.parts[: i + 1]), p.parts[i + 1].lower()
+    return None
+
+
+def _workspaces_compatible(
+    caller_payload: Any, sib_data: Any, *, parent_cid: str = "", brain_root: Optional[Path] = None
+) -> bool:
     """Check whether caller payload and sibling state belong to compatible workspaces."""
-    caller_res = {str(p) for p in _resolved_workspace_paths(caller_payload.get("workspacePaths"))}
-    sib_res = {str(p) for p in _resolved_workspace_paths(sib_data.get("workspace_roots"))}
+    raw_c = caller_payload.get("workspacePaths") if isinstance(caller_payload, dict) else caller_payload
+    raw_s = (sib_data.get("workspace_roots") or sib_data.get("workspacePaths")) if isinstance(sib_data, dict) else sib_data
+    c_paths, s_paths = _resolved_workspace_paths(raw_c), _resolved_workspace_paths(raw_s)
+    caller_res, sib_res = {str(p) for p in c_paths}, {str(p) for p in s_paths}
     if not caller_res or not sib_res or (caller_res & sib_res):
         return True
-    for cp in caller_res:
-        c_parts = Path(cp).parts
-        for sp in sib_res:
-            s_parts = Path(sp).parts
-            if ("worktrees" in c_parts and "worktrees" in s_parts and c_parts[: c_parts.index("worktrees") + 1] == s_parts[: s_parts.index("worktrees") + 1]) or ("worktrees" in c_parts and sp in cp) or ("worktrees" in s_parts and cp in sp):
+    norm_pcid = parent_cid.strip().lower()
+    for cp_p in c_paths:
+        if (c_wt := _worktree_session_info(cp_p)) is not None:
+            for sp_p in s_paths:
+                if _worktree_session_info(sp_p) == c_wt and (not norm_pcid or c_wt[1] == norm_pcid):
+                    return True
+    c_gits = {
+        gd
+        for p in c_paths
+        if (not norm_pcid or (wt := _worktree_session_info(p)) is None or wt[1] == norm_pcid)
+        and (gd := _resolve_git_common_dir(p)) is not None
+    }
+    if c_gits and any((gd := _resolve_git_common_dir(p)) is not None and gd in c_gits for p in s_paths):
+        return True
+    if norm_pcid and any((s_wt := _worktree_session_info(sp)) is None or s_wt[1] == norm_pcid for sp in s_paths):
+        wt_base = (brain_root.parent / "worktrees").resolve() if brain_root is not None else None
+        allow_seg = len(norm_pcid) >= 6 or (brain_root is not None and (brain_root / parent_cid).is_dir())
+        for cp_p in c_paths:
+            if wt_base is not None:
+                try:
+                    if (rel := cp_p.relative_to(wt_base).parts) and rel[0].lower() == norm_pcid:
+                        return True
+                except ValueError:
+                    pass
+            if allow_seg and (c_wt := _worktree_session_info(cp_p)) is not None and c_wt[1] == norm_pcid:
                 return True
     return False
 
@@ -223,13 +319,12 @@ def _is_non_subagent_user_session(payload: Dict[str, Any], state: Dict[str, Any]
     cid = str(payload.get("conversationId") or "").strip().lower()
     subagents = state.get("subagents")
     raw_wps = payload.get("workspacePaths")
-    wps_iter = raw_wps if isinstance(raw_wps, (list, tuple)) else ()
     if (
         state.get("session_evaluated") is True
         and not state.get("self_subagent_meta")
         and not state.get("is_subagent_session")
         and not (cid and isinstance(subagents, dict) and cid in subagents)
-        and not any(isinstance(wp, str) and "/worktrees/" in wp.replace("\\", "/") for wp in wps_iter)
+        and not any(_is_subagent_worktree_path(p, payload) for p in _resolved_workspace_paths(raw_wps))
     ):
         return True
     raw_lui = payload.get("lastUserInput")
@@ -258,7 +353,7 @@ def _claim_sibling_subagent(payload: Dict[str, Any], cid: str, can_claim_pending
             if sib_path.parent == resolved_art:
                 continue
             sib_data = _read_sibling_snapshot(sib_path)
-            if not isinstance(sib_data, dict) or not _workspaces_compatible(payload, sib_data):
+            if not isinstance(sib_data, dict) or not _workspaces_compatible(payload, sib_data, parent_cid=sib_path.parent.name, brain_root=brain_dir):
                 continue
             sib_subs = sib_data.get("subagents")
             if cid and isinstance(sib_subs, dict) and isinstance(sib_subs.get(cid), dict):
@@ -273,7 +368,7 @@ def _claim_sibling_subagent(payload: Dict[str, Any], cid: str, can_claim_pending
                 continue
             with state_transaction(sib_path):
                 fresh = _load_state(sib_path)
-                if not _workspaces_compatible(payload, fresh) or _is_parent_orchestrator(cid, fresh):
+                if not _workspaces_compatible(payload, fresh, parent_cid=sib_path.parent.name, brain_root=brain_dir) or _is_parent_orchestrator(cid, fresh):
                     continue
                 fresh_subs = fresh.get("subagents")
                 if cid and isinstance(fresh_subs, dict) and isinstance(fresh_subs.get(cid), dict):
@@ -314,8 +409,7 @@ def _is_known_subagent(payload: Dict[str, Any], state: Dict[str, Any], *, persis
         return True
     if payload.get("isSubagent") is True or state.get("is_subagent_session") is True:
         return True
-    raw_wps = payload.get("workspacePaths")
-    return isinstance(raw_wps, (list, tuple)) and any(isinstance(wp, str) and "/worktrees/" in wp.replace("\\", "/") for wp in raw_wps)
+    return any(_is_subagent_worktree_path(p, payload) for p in _resolved_workspace_paths(payload.get("workspacePaths")))
 
 
 def _preclaim_subagent_meta(payload: Dict[str, Any]) -> None:
@@ -642,7 +736,7 @@ def _update_parent_brain_siblings(
                 if (
                     any(c in sib_subs for c in cids)
                     or (parent_cid and (root_cid == parent_cid or sib_path.parent.name.lower() == parent_cid))
-                ) and _workspaces_compatible(payload, sib_data) and updater(sib_data, sib_subs):
+                ) and _workspaces_compatible(payload, sib_data, parent_cid=sib_path.parent.name, brain_root=brain_dir) and updater(sib_data, sib_subs):
                     _save_state(sib_path, sib_data)
     except (OSError, ValueError):
         pass

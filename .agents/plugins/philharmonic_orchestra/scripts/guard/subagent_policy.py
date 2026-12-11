@@ -26,7 +26,7 @@ from guard.model_tiers import (
 from guard.identity import (
     _brain_dir_from_artifact, _get_subagent_type, _is_root_orchestrator, _is_scout_subagent,
     _is_scratch_only_subagent, _is_strict_readonly_subagent, _is_within_allowed_roots,
-    _read_sibling_snapshot, _subagent_meta_for_caller, _sync_subagents_from_transcript,
+    _read_sibling_snapshot, _resolved_workspace_paths, _subagent_meta_for_caller, _sync_subagents_from_transcript,
 )
 from guard.path_guards import (
     _extract_target_path, _find_allowed_files_overlap, _get_subagent_allowed_files,
@@ -346,14 +346,22 @@ def _is_simple_readonly_task(type_name: str, prompt_text: str) -> bool:
     return _is_simple_readonly_prompt(prompt_text)
 
 
-def _validate_spec_file_header(prompt_text: str, type_name: str) -> Tuple[Optional[str], Optional[str]]:
+def _resolve_spec_path(raw_val: str, workspace_paths: Any = None) -> Path:
+    """Resolve SPEC_FILE path against workspacePaths first, falling back to PROJECT_ROOT."""
+    raw_path = Path(os.path.expanduser(raw_val))
+    if raw_path.is_absolute():
+        return raw_path.resolve()
+    cands = [(rt / raw_path).resolve() for rt in (*_resolved_workspace_paths(workspace_paths), PROJECT_ROOT)]
+    return next((c for c in cands if c.is_file()), cands[0])
+
+
+def _validate_spec_file_header(prompt_text: str, type_name: str, workspace_paths: Any = None) -> Tuple[Optional[str], Optional[str]]:
     """Validate SPEC_FILE: header. Returns (resolved_spec_path_str, error_reason)."""
     raw_val = _parse_header(prompt_text, SPEC_FILE_HEADER_RE)
     if not raw_val:
         return None, None
     try:
-        raw_path = Path(os.path.expanduser(raw_val))
-        resolved_path = (raw_path if raw_path.is_absolute() else (PROJECT_ROOT / raw_path)).resolve()
+        resolved_path = _resolve_spec_path(raw_val, workspace_paths)
     except (OSError, ValueError):
         return None, f"[ORCHESTRATOR GUARD] SPEC_FILE '{raw_val}' is not a valid path."
 
@@ -571,7 +579,7 @@ def _validate_and_prepare_subagent_entry(
         spawn_record["verification_contract"] = bool(
             target_tier != "lite" and rule_count > 3 and VERDICT_CONTRACT_RE.search(prompt_text)
         )
-    spec_file, spec_err = _validate_spec_file_header(prompt_text, type_name)
+    spec_file, spec_err = _validate_spec_file_header(prompt_text, type_name, (payload or {}).get("workspacePaths"))
     if spec_err:
         return _entry_deny(spec_err)
     if spec_file:
@@ -786,8 +794,7 @@ def _check_send_message_impl_reuse(
     prev_spec = raw_prev_spec
     if raw_prev_spec:
         try:
-            p = Path(os.path.expanduser(raw_prev_spec))
-            prev_spec = str((p if p.is_absolute() else (PROJECT_ROOT / p)).resolve())
+            prev_spec = str(_resolve_spec_path(raw_prev_spec, payload.get("workspacePaths")))
         except (OSError, ValueError):
             pass
     if spec_file and ((prev_spec and spec_file != prev_spec) or (not prev_spec and str(recipient_meta.get("status") or "").strip().lower() == "completed")):
@@ -957,7 +964,7 @@ def _handle_send_message(
     if is_blind_judge_recipient and (leak := _detect_blind_judge_leak(message, payload=payload)):
         return _deny(f"[ORCHESTRATOR GUARD] Blind judging violation: judge prompt leaks model identity ('{leak}'). Anonymize proposals before invoking judge.")
 
-    spec_file, spec_err = _validate_spec_file_header(message, recipient_type)
+    spec_file, spec_err = _validate_spec_file_header(message, recipient_type, payload.get("workspacePaths"))
     if spec_err:
         return _deny(spec_err)
 
@@ -1399,7 +1406,7 @@ def _handle_run_workflow(
     cwd = args.get("Cwd")
     if cwd:
         cwd_str = str(cwd)
-        if _is_guard_state_target(cwd_str, payload=payload) or _is_guard_plugin_target(cwd_str) or _is_guard_plugin_cwd(cwd_str):
+        if _is_guard_state_target(cwd_str, payload=payload) or _is_guard_plugin_target(cwd_str, payload=payload) or _is_guard_plugin_cwd(cwd_str):
             return _deny("[ORCHESTRATOR GUARD] Workflow Cwd cannot target guard state or plugin files.")
         if not _is_within_allowed_roots(cwd_str, roots):
             return {"decision": "ask"}
@@ -1411,8 +1418,8 @@ def _handle_run_workflow(
         if (
             _is_guard_state_target(sp_str, payload=payload, cwd=base_cwd)
             or _is_guard_state_target(sp_resolved_str, payload=payload)
-            or _is_guard_plugin_target(sp_str, base_cwd)
-            or _is_guard_plugin_target(sp_resolved_str, base_cwd)
+            or _is_guard_plugin_target(sp_str, base_cwd, payload=payload)
+            or _is_guard_plugin_target(sp_resolved_str, base_cwd, payload=payload)
         ):
             return _deny("[ORCHESTRATOR GUARD] Workflow ScriptPath cannot target guard state or plugin files.")
         if not _is_within_allowed_roots(sp_resolved_str, roots):
