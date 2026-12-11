@@ -5,7 +5,7 @@ import json, os, re, stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from guard.ast_guard import _check_test_runner_args, _is_test_command
+from guard.ast_guard import _check_test_runner_args, _is_safe_py_compile_invocation, _is_test_command
 from guard.constants import PROJECT_ROOT
 from guard.identity import _allowed_roots, _is_within_allowed_roots, _resolve_git_common_dir
 from guard.path_guards import (
@@ -214,6 +214,12 @@ def _is_root_allowlisted_subcmd(
         if ok_py and mode == "script" and Path(target).name.lower() == "orchestrator_guard.py":
             if _is_readonly_canonical_guard_invocation(target, rest, cur_dir, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False):
                 return True, cur_dir
+        if (
+            allow_git_commit and ok_py and mode == "m" and target == "py_compile"
+            and not is_piped_in and not has_input_redir and not sub.redir_targets and not _UNQUOTED_REDIR_OUT_RE.search(sub.unquoted)
+            and _is_safe_py_compile_invocation(arg_tokens, cur_dir, payload)
+        ):
+            return True, cur_dir
 
     if allow_scratch_writes and is_canon and _is_safe_scratch_shell_subcmd(sc, cur_dir, payload, state, require_doc_ext=require_doc_ext, parsed_sub=sub):
         return True, cur_dir

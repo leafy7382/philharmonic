@@ -6149,6 +6149,155 @@ class TestOrchestratorGuard(unittest.TestCase):
         orchestrator_guard.handle_pre_invocation(child_a_p)
         self.assertNotIn("self_subagent_meta", self._load_st(child_a_p))
 
+    def test_py_compile_support(self) -> None:
+        import shutil
+        import guard.ast_guard as guard_ast
+
+        root_p = self._brain_payload("pycompile-root", lastUserInput="/philharmonic pycompile")
+        orchestrator_guard._cli_activate(root_p)
+
+        ws = Path(tempfile.mkdtemp(prefix="_tmp_pyc_ws_"))
+        try:
+            (ws / "pkg").mkdir(parents=True, exist_ok=True)
+            (ws / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (ws / "pkg" / "mod.py").write_text("y = 2\n", encoding="utf-8")
+            (ws / "README.md").write_text("hi\n", encoding="utf-8")
+            (ws / "link.py").symlink_to("README.md")
+            (ws / ".agents" / ".state").mkdir(parents=True, exist_ok=True)
+            (ws / ".agents" / ".state" / "evil.py").write_text("z = 3\n", encoding="utf-8")
+            (ws / "brain").mkdir(exist_ok=True)
+            (ws / "brain" / "evil.py").write_text("z = 3\n", encoding="utf-8")
+            (ws / "scratch").mkdir(exist_ok=True)
+            (ws / "scratch" / "evil.py").write_text("z = 3\n", encoding="utf-8")
+            venv_bin = ws / ".venv" / "bin"
+            venv_bin.mkdir(parents=True, exist_ok=True)
+            venv_py = venv_bin / "python3"
+            venv_py.symlink_to(sys.executable)
+
+            ws_root_p = self._brain_payload("pycompile-ws-root", workspacePaths=[str(ws)], lastUserInput="/philharmonic ws pycompile")
+            orchestrator_guard._cli_activate(ws_root_p)
+
+            # 1. Direct _is_safe_py_compile_invocation positive & negative cases
+            for ok_args in (
+                ["-m", "py_compile", "app.py"],
+                ["-B", "-m", "py_compile", "-q", "app.py", "pkg/mod.py"],
+                ["-m", "py_compile", "--", "-q.py"],
+            ):
+                self.assertTrue(guard_ast._is_safe_py_compile_invocation(ok_args, cwd=str(ws), payload=ws_root_p), f"Should allow {ok_args}")
+            self.assertTrue(
+                guard_ast._is_safe_py_compile_invocation(
+                    ["-B", "-m", "py_compile", "-q", ".agents/plugins/philharmonic_orchestra/scripts/guard/constants.py"],
+                    cwd=str(orchestrator_guard.PROJECT_ROOT),
+                    payload=root_p,
+                )
+            )
+            for bad_args in (
+                ["-m", "py_compile"],
+                ["-m", "py_compile", "-q"],
+                ["-m", "py_compile", "-"],
+                ["-m", "py_compile", "--", "-"],
+                ["-m", "py_compile", "-d", "evil", "app.py"],
+                ["-m", "py_compile", "-o", "out.pyc", "app.py"],
+                ["-m", "py_compile", "/etc/passwd"],
+                ["-m", "py_compile", "README.md"],
+                ["-m", "py_compile", "app.PY"],
+                ["-m", "py_compile", "app.py/"],
+                ["-m", "py_compile", "/tmp/evil.py"],
+                ["-m", "py_compile", "../outside.py"],
+                ["-m", "py_compile", ".agents/.state/orchestrator_state.json"],
+                ["-m", "py_compile", ".agents/.state/evil.py"],
+                ["-m", "py_compile", "brain/evil.py"],
+                ["-m", "py_compile", "scratch/evil.py"],
+                ["-m", "py_compile", "*.py"],
+                ["-m", "py_compile", "$FILE.py"],
+                ["-m", "py_compile", "~/app.py"],
+                ["-c", "import py_compile; py_compile.compile('app.py')"],
+                ["-m", "py_compile", "app.py\x00.py"],
+                ["-X", "pycache_prefix=.agents/.state", "-m", "py_compile", "app.py"],
+                ["-X", "pycache_prefix=/tmp/evil", "-m", "py_compile", "app.py"],
+                ["-Xpycache_prefix=/tmp/evil", "-m", "py_compile", "app.py"],
+                ["-BX", "pycache_prefix=/tmp/evil", "-m", "py_compile", "app.py"],
+                ["-m", "py_compile", "link.py"],
+            ):
+                self.assertFalse(guard_ast._is_safe_py_compile_invocation(bad_args, cwd=str(ws), payload=ws_root_p), f"Must reject {bad_args}")
+
+            # Never recognized as a unit test command
+            self.assertFalse(guard_ast._is_test_command("python3 -m py_compile app.py", cur_dir=str(ws), payload=ws_root_p))
+            self.assertFalse(
+                guard_ast._is_test_command(
+                    "python3 -B -m py_compile -q .agents/plugins/philharmonic_orchestra/scripts/guard/constants.py",
+                    cur_dir=str(orchestrator_guard.PROJECT_ROOT),
+                    payload=root_p,
+                )
+            )
+
+            # 2. Register subagents for role checks
+            self._reg_sub("implementer", "pyc-impl", "flash", payload=ws_root_p, allowed_files=["app.py"])
+            impl_p = dict(ws_root_p, conversationId="pyc-impl", isSubagent=True)
+            readonly_payloads = []
+            for ro_type in ("scout", "verifier", "reviewer", "judge", "research", "council"):
+                ro_cid = f"pyc-{ro_type}"
+                self._reg_sub(ro_type, ro_cid, "flash_lite" if ro_type == "scout" else "flash", payload=ws_root_p)
+                readonly_payloads.append((ro_type, dict(ws_root_p, conversationId=ro_cid, isSubagent=True)))
+
+            # Allowed on Root & implementer (including workspace venv runner and plugin .py files)
+            allowed_cmds = (
+                ("python3 -m py_compile app.py", str(ws)),
+                (f"{venv_py} -B -m py_compile app.py", str(ws)),
+                ("python3 -B -m py_compile -q .agents/plugins/philharmonic_orchestra/scripts/guard/constants.py", str(orchestrator_guard.PROJECT_ROOT)),
+            )
+            for idx, (ok_cmd, cmd_cwd) in enumerate(allowed_cmds, start=1):
+                self._seed_state(ws_root_p, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0})
+                self.assertEqual(self._pre("run_command", {"CommandLine": ok_cmd, "Cwd": cmd_cwd}, base=ws_root_p, invocationNum=idx)["decision"], "allow", f"Root must allow {ok_cmd}")
+                self._seed_state(impl_p, test_receipt={"dirty": False, "code_dirty": False, "verified": False, "mutation_epoch": 0})
+                self.assertEqual(self._pre("run_command", {"CommandLine": ok_cmd, "Cwd": cmd_cwd}, base=impl_p, call_id=f"pyc-ok-{idx}")["decision"], "allow", f"Implementer must allow {ok_cmd}")
+                impl_rcpt = self._load_st(impl_p)["test_receipt"]
+                self.assertFalse(impl_rcpt.get("dirty"), f"py_compile must not mark dirty on implementer: {ok_cmd}")
+                self.assertFalse(impl_rcpt.get("code_dirty"), f"py_compile must not mark code_dirty on implementer: {ok_cmd}")
+
+            # Denied on strict-readonly and scratch-only subagents
+            for ro_type, ro_p in readonly_payloads:
+                for ro_cmd in ("python3 -m py_compile app.py", f"{venv_py} -B -m py_compile app.py"):
+                    self.assertEqual(self._pre("run_command", {"CommandLine": ro_cmd, "Cwd": str(ws)}, base=ro_p)["decision"], "deny", f"{ro_type} must deny {ro_cmd}")
+
+            # Denied forms on both Root and implementer
+            denied_cmds = (
+                "python3 -m py_compile -",
+                "python3 -m py_compile -d evil app.py",
+                "python3 -m py_compile /etc/passwd",
+                "python3 -m py_compile /tmp/evil.py",
+                "python3 -m py_compile .agents/.state/orchestrator_state.json",
+                "python3 -m py_compile .agents/.state/evil.py",
+                "python3 -m py_compile app.py > out.txt",
+                "python3 -m py_compile app.py > /tmp/out.txt",
+                "python3 -m py_compile *.py",
+                'python3 -c "import py_compile; py_compile.compile(\'app.py\')"',
+                "python3 -m py_compile",
+                "cat app.py | python3 -m py_compile app.py",
+                "python3 -m py_compile app.py < README.md",
+                "python3 -X pycache_prefix=.agents/.state -m py_compile app.py",
+                "python3 -X pycache_prefix=/tmp/evil -m py_compile app.py",
+                "python3 -Xpycache_prefix=/tmp/evil -m py_compile app.py",
+                "PYTHONPYCACHEPREFIX=/tmp/evil python3 -m py_compile app.py",
+                "python3 -m py_compile link.py",
+            )
+            for bad_cmd in denied_cmds:
+                self.assertNotEqual(self._pre("run_command", {"CommandLine": bad_cmd, "Cwd": str(ws)}, base=ws_root_p)["decision"], "allow", f"Root must not allow {bad_cmd}")
+                self.assertNotEqual(self._pre("run_command", {"CommandLine": bad_cmd, "Cwd": str(ws)}, base=impl_p)["decision"], "allow", f"Implementer must not allow {bad_cmd}")
+
+            # 3. Receipt invariance: py_compile NEVER clears dirty / code_dirty receipts
+            valid_report = "STATUS: COMPLETED\nFILES_CHANGED: app.py\nVERIFICATION: ran py_compile\nNOTES:\n- done\n"
+            for role_name, role_p, stop_msg in (("root", ws_root_p, ""), ("implementer", impl_p, valid_report)):
+                self._seed_state(role_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "mutation_epoch": 1}, stop_reminded_executions=[], stop_block_streaks={})
+                self._post("run_command", {"CommandLine": "python3 -m py_compile app.py", "Cwd": str(ws)}, output="", exit_code=0, base=role_p, call_id=f"pyc-rcpt-{role_name}")
+                rcpt = self._load_st(role_p)["test_receipt"]
+                self.assertTrue(rcpt.get("dirty"), f"{role_name} py_compile must not clear dirty")
+                self.assertTrue(rcpt.get("code_dirty"), f"{role_name} py_compile must not clear code_dirty")
+                self.assertFalse(rcpt.get("verified"), f"{role_name} py_compile must not mark verified")
+                self.assertEqual(self._stop(stop_msg, base=role_p, executionNum=501)["decision"], "continue")
+        finally:
+            shutil.rmtree(ws, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

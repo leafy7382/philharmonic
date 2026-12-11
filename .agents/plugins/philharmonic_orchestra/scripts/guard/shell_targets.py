@@ -5,7 +5,9 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from guard.ast_guard import _check_test_runner_args, _extract_pytest_target_check, _is_test_command
+from guard.ast_guard import (
+    _check_test_runner_args, _extract_pytest_target_check, _is_safe_py_compile_invocation, _is_test_command,
+)
 from guard.constants import PROJECT_ROOT
 from guard.identity import _allowed_roots, _is_within_allowed_roots
 from guard.path_guards import (
@@ -379,6 +381,9 @@ def _extract_python_subcmd_targets(
             or not _check_test_runner_args(sub.verb, args, eff_cwd, payload)
         )
         return targets, has_unv
+    if mode == "m" and target == "py_compile":
+        if not cwd_unknown and not is_piped_in and not has_in_redir and not sub.redir_targets and _is_safe_py_compile_invocation(args, eff_cwd, payload):
+            return [], False
     if mode == "script" and Path(target).name.lower() == "orchestrator_guard.py":
         if not _is_readonly_canonical_guard_invocation(target, mod_args, eff_cwd, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown):
             return [guard_sentinel], True

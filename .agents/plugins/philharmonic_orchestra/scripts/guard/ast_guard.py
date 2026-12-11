@@ -1,16 +1,23 @@
 """Shared test-runner argument validation and test command recognition."""
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import posixpath
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from guard.constants import TRIVIAL_TEST_FLAG_RE
-from guard.path_guards import _is_staging_or_tmp_path, _resolve_cmd_target
+from guard.constants import PROJECT_ROOT, TRIVIAL_TEST_FLAG_RE
+from guard.identity import _resolved_workspace_paths
+from guard.path_guards import (
+    _has_shell_path_expansion, _is_artifact_path, _is_guard_state_target,
+    _is_staging_or_tmp_path, _resolve_cmd_target,
+)
 from guard.shell_tokens import (
     FlagSpec, ParsedCommand, ParsedSubcmd, _OPAQUE_EXEC_VERBS, _PY_VERB_RE, _SHELL_WRAPPER_VERBS,
-    _advance_effective_cwd, _fold_shell_line_continuations, _has_unquoted_cmd_subst, _is_canonical_cmd_path,
-    _is_dangerous_env_assignment, _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
+    _advance_effective_cwd, _fold_shell_line_continuations, _has_nul_or_surrogate_input,
+    _has_unquoted_cmd_subst, _is_canonical_cmd_path, _is_dangerous_env_assignment,
+    _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
 )
 
 _PYTEST_NO_PLUGIN_RE = re.compile(r"^no:[A-Za-z0-9_.-]+$")
@@ -117,6 +124,67 @@ def _check_test_runner_args(verb: str, arg_tokens: List[str], cur_dir: str = "",
         return False
     if chk_staging and any((val := (t.split("=", 1)[1] if "=" in t else ("" if t.startswith("-") else t))) and _is_staging_test_path(val, cur_dir, safe_pl) for t in arg_tokens if t != "--"):
         return False
+    return True
+
+
+def _is_safe_py_compile_invocation(
+    args: List[str], cwd: str = "", payload: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Validate python -m py_compile args against flags, expansions, state, and workspace bounds."""
+    ok_py, mode, target, rest = _parse_python_cli(args)
+    if not ok_py or mode != "m" or target != "py_compile":
+        return False
+    m_end = len(args) - len(rest)
+    pre_m = args[: m_end - (2 if m_end >= 2 and args[m_end - 1] == "py_compile" else 1)]
+    if any(t.startswith("-") and not t.startswith("--") and "X" in t.split("W", 1)[0] for t in pre_m):
+        return False
+    after_dd, files = False, []
+    for tok in rest:
+        if not after_dd and tok == "--":
+            after_dd = True
+        elif not after_dd and tok == "-q":
+            continue
+        elif tok == "-" or (not after_dd and tok.startswith("-")):
+            return False
+        else:
+            files.append(tok)
+    if not files:
+        return False
+    safe_pl = payload if isinstance(payload, dict) else {}
+    eff_cwd = cwd or str(PROJECT_ROOT)
+    ws_roots = list(dict.fromkeys([PROJECT_ROOT.resolve(), *_resolved_workspace_paths(safe_pl.get("workspacePaths"))]))
+    try:
+        base = Path(os.path.expanduser(eff_cwd))
+        if not base.is_absolute():
+            base = PROJECT_ROOT / base
+        tmp_root = Path("/tmp").resolve()
+    except (OSError, ValueError):
+        return False
+    for f in files:
+        if not f or _has_nul_or_surrogate_input(f) or _has_shell_path_expansion(f):
+            return False
+        if f.endswith(("/", "\\")) or not f.endswith(".py") or Path(f).suffix != ".py":
+            return False
+        if _is_guard_state_target(f, payload=safe_pl, cwd=eff_cwd):
+            return False
+        try:
+            raw_p = Path(os.path.expanduser(f))
+            resolved = (raw_p if raw_p.is_absolute() else (base / raw_p)).resolve()
+        except (OSError, ValueError):
+            return False
+        if resolved.is_dir() or resolved.suffix.lower() != ".py":
+            return False
+        matched_root = next((rt for rt in ws_roots if rt in resolved.parents), None)
+        if matched_root is None:
+            return False
+        rel_parts = resolved.relative_to(matched_root).parts
+        if any(rel_parts[i] == ".agents" and rel_parts[i + 1] == ".state" for i in range(len(rel_parts) - 1)):
+            return False
+        if _is_artifact_path(str(resolved), safe_pl) or any(p.lower() in {"brain", "scratch"} for p in rel_parts):
+            return False
+        matched_in_tmp = (matched_root == tmp_root or tmp_root in matched_root.parents) and matched_root != tmp_root
+        if not matched_in_tmp and _is_staging_or_tmp_path(str(resolved), safe_pl):
+            return False
     return True
 
 
