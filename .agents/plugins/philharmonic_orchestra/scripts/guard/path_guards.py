@@ -11,7 +11,10 @@ from guard.constants import (
     NON_CODE_CLEANUP_SUFFIXES, PATH_ARG_KEYS, PLUGIN_CACHE_RM_DIRS, PROJECT_ROOT,
     READ_TOOLS, SCRIPT_DIR, SEARCH_TOOLS, SOURCE_CODE_EXTENSIONS,
 )
-from guard.identity import _is_known_subagent, _normalize_subagent_meta, _read_sibling_snapshot, _resolved_workspace_paths, _workspaces_compatible
+from guard.identity import (
+    _is_known_subagent, _is_subagent_worktree_path, _normalize_subagent_meta,
+    _read_sibling_snapshot, _resolved_workspace_paths, _workspaces_compatible,
+)
 from guard.state_store import _save_state
 
 _STATE_NAMES = frozenset({"orchestrator_state.json", "orchestrator_state.lock"})
@@ -286,7 +289,11 @@ def _is_worktree_path(target: str, payload: Dict[str, Any]) -> bool:
         resolved_target = Path(os.path.expanduser(target)).resolve()
     except (OSError, ValueError):
         return False
-    if (brain_dir := _guard_roots(payload)["brain_dir"]) is not None:
+    roots = _guard_roots(payload)
+    proj_root = roots["proj_root"]
+    if (proj_root == resolved_target or proj_root in resolved_target.parents) and not _is_subagent_worktree_path(proj_root, payload):
+        return False
+    if (brain_dir := roots["brain_dir"]) is not None:
         wt_root = brain_dir.parent / "worktrees"
         if resolved_target == wt_root or wt_root in resolved_target.parents:
             return True

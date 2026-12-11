@@ -5914,7 +5914,7 @@ class TestOrchestratorGuard(unittest.TestCase):
         for d in (root_brain, child_brain, other_brain):
             d.mkdir(parents=True, exist_ok=True)
 
-        with mock.patch.object(guard_identity, "PROJECT_ROOT", selfhost_repo):
+        with mock.patch.object(guard_identity, "PROJECT_ROOT", selfhost_repo), mock.patch.object(guard_pg, "PROJECT_ROOT", selfhost_repo):
             self.assertFalse(guard_identity._is_subagent_worktree_path(base_tmp / "normal_repo", {"artifactDirectoryPath": str(root_brain)}))
             self.assertFalse(guard_identity._is_subagent_worktree_path(selfhost_repo, {"artifactDirectoryPath": str(root_brain)}))
             self.assertFalse(guard_identity._is_subagent_worktree_path(selfhost_repo, {"artifactDirectoryPath": str(other_brain)}))
@@ -5922,6 +5922,8 @@ class TestOrchestratorGuard(unittest.TestCase):
             distinct_wt = app_root / "worktrees" / parent_cid / "other-branch"
             distinct_wt.mkdir(parents=True, exist_ok=True)
             self.assertTrue(guard_identity._is_subagent_worktree_path(distinct_wt, {"artifactDirectoryPath": str(root_brain)}))
+            self.assertFalse(guard_pg._is_worktree_path(str(selfhost_repo / "file.py"), {"artifactDirectoryPath": str(other_brain)}))
+            self.assertTrue(guard_pg._is_worktree_path(str(distinct_wt / "file.py"), {"artifactDirectoryPath": str(other_brain)}))
 
             root_self_p = {
                 "conversationId": parent_cid,
