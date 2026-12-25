@@ -612,6 +612,9 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
             if cid and not state.get("root_conversation_id"):
                 state["root_conversation_id"] = cid
                 changed = True
+            if isinstance(raw_mn := payload.get("modelName"), str) and (mn := raw_mn.strip()) and state.get("root_model_name") != mn:
+                state["root_model_name"] = mn
+                changed = True
 
             user_input = str(payload.get("lastUserInput") or "")
             if state.get("plan_execute_phase"):
@@ -672,7 +675,7 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
         _save_state(payload, state)
         return {"injectSteps": [{"ephemeralMessage": (
             "[ORCHESTRATOR GUARD] Subagent context isolation active: ignore root orchestrator delegation rules in SKILL.md. "
-            "Execute only your assigned TASK and RULES, and return strictly the 4-header REPORT FORMAT (STATUS, FILES_CHANGED, "
+            "Execute only your assigned TASK and RULES, start directly with STATUS: (no preamble), and return strictly the 4-header REPORT FORMAT (STATUS, FILES_CHANGED, "
             "VERIFICATION, NOTES; allowing up to 10 '-' bullet lines under NOTES and requiring inline error cause plus file:// .log URI "
             "when BLOCKED or FAILED; status may be COMPLETED, CHECKPOINT, NEEDS_REPLAN, BLOCKED, or FAILED; scouts may use compact 2-header STATUS + NOTES)."
         )}]}

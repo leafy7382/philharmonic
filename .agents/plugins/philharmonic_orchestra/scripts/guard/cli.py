@@ -4,48 +4,65 @@ from __future__ import annotations
 import json, os, re, sys
 from typing import Any, Callable, Dict, List, Optional
 
-_ESCALATION_MODEL_RE = re.compile(r"(?:tiered-high|xhigh|opus|\bpro\b|neon)", re.I)
+_ESCALATION_MODEL_RE = re.compile(r"(?:tiered-high|xhigh|(?<![a-z0-9])max(?![a-z0-9])|opus|sonnet|\bpro\b|neon|carbon|argon)", re.I)
 
 
 def _audit_subagent_models(payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
     """Audit sibling subagent transcripts for unexpected heavy-model escalation."""
     from pathlib import Path
     subagents, art = state.get("subagents"), payload.get("artifactDirectoryPath")
-    if not art or not isinstance(subagents, dict) or not subagents: return {"checked": 0, "escalations": []}
-    try: resolved_art = Path(art).resolve()
-    except (OSError, ValueError): return {"checked": 0, "escalations": []}
+    if not art or not isinstance(subagents, dict) or not subagents:
+        return {"checked": 0, "escalations": []}
+    try:
+        resolved_art = Path(art).resolve()
+    except (OSError, ValueError):
+        return {"checked": 0, "escalations": []}
     brain_dir = resolved_art.parent if resolved_art.parent.name == "brain" else None
-    if brain_dir is None: return {"checked": 0, "escalations": []}
+    if brain_dir is None:
+        return {"checked": 0, "escalations": []}
     checked, escalations = 0, []
     for cid, meta in subagents.items():
-        req = str(meta.get("model") or "").strip().lower() if isinstance(meta, dict) else ""
-        if req not in {"flash", "flash_lite"}: continue
+        if not isinstance(meta, dict):
+            continue
+        req = str(meta.get("model") or "").strip().lower()
+        tier = str(meta.get("model_tier") or "").strip().lower()
+        if req not in {"flash", "flash_lite"} and tier not in {"lite", "standard"}:
+            continue
         tr_path = brain_dir / str(cid) / ".system_generated" / "logs" / "transcript.jsonl"
         try:
-            if not tr_path.is_file(): continue
-            with tr_path.open("rb") as fh: lines = fh.read(32768).decode("utf-8", errors="replace").splitlines()
-        except (OSError, ValueError, UnicodeError): continue
+            if not tr_path.is_file():
+                continue
+            with tr_path.open("rb") as fh:
+                lines = fh.read(32768).decode("utf-8", errors="replace").splitlines()
+        except (OSError, ValueError, UnicodeError):
+            continue
         actual = None
         for line in lines:
-            if not (stripped := line.strip()): continue
-            try: rec = json.loads(stripped)
-            except (ValueError, json.JSONDecodeError): continue
+            if not (stripped := line.strip()):
+                continue
+            try:
+                rec = json.loads(stripped)
+            except (ValueError, json.JSONDecodeError):
+                continue
             if isinstance(rec, dict) and rec.get("type") == "PLANNER_RESPONSE" and isinstance(m := rec.get("model"), str) and m.strip():
                 actual = m.strip()
                 break
         if actual:
             checked += 1
-            if _ESCALATION_MODEL_RE.search(actual) and "flash" not in actual.lower():
+            matched_toks = [m.group(0).lower() for m in _ESCALATION_MODEL_RE.finditer(actual)]
+            req_toks = {m.group(0).lower() for m in _ESCALATION_MODEL_RE.finditer(req)}
+            if matched_toks and "flash" not in actual.lower() and any(tok not in req_toks for tok in matched_toks):
                 escalations.append({"cid": cid, "requested": req, "actual": actual})
     return {"checked": checked, "escalations": escalations}
 
 
 def _cli_status(payload: Dict[str, Any]) -> Dict[str, Any]:
     from guard.constants import PROJECT_ROOT
-    from guard.model_tiers import get_model_tier_map
+    from guard.model_tiers import get_model_runtime_config
     from guard.state_store import _current_invocation_key, _get_circuit_breaker, _get_test_receipt, _load_state, _state_file_path
     state = _load_state(payload)
     inv_key = _current_invocation_key(payload, state)
+    tier_map, _, inherit_policy = get_model_runtime_config()
     subagents_summary: Dict[str, Any] = {}
     for cid, meta in (state.get("subagents") or {}).items():
         if isinstance(meta, dict):
@@ -62,7 +79,7 @@ def _cli_status(payload: Dict[str, Any]) -> Dict[str, Any]:
         "projectRoot": str(PROJECT_ROOT), "stateFile": str(_state_file_path(payload)),
         "active": bool(state.get("active", False)), "planExecutePhase": bool(state.get("plan_execute_phase", False)),
         "rootConversationId": state.get("root_conversation_id"), "currentInvocation": inv_key,
-        "modelTiers": get_model_tier_map(), "activeSubagents": subagents_summary,
+        "modelTiers": tier_map, "highReasoningInherit": inherit_policy, "activeSubagents": subagents_summary,
         "pendingSpawns": state.get("pending_spawns", []), "cohorts": state.get("cohorts", {}),
         "councils": state.get("councils", {}), "swarmWorkers": state.get("swarm_workers", {}),
         "activeEvalCmd": state.get("active_eval_cmd"), "directBudget": state.get("direct_budget", {}).get(inv_key, {}),
@@ -93,7 +110,7 @@ def _cli_reset(payload: Dict[str, Any]) -> Dict[str, Any]:
 
 def _cli_doctor(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     from guard.constants import PROJECT_ROOT
-    from guard.model_tiers import get_model_tier_map, validate_model_config
+    from guard.model_tiers import get_model_runtime_config, validate_model_config
     plugin_dir = PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra"
     plugin_hooks, workspace_hooks = plugin_dir / "hooks.json", PROJECT_ROOT / ".agents" / "hooks.json"
     skill_file = plugin_dir / "skills" / "philharmonic" / "SKILL.md"
@@ -120,7 +137,14 @@ def _cli_doctor(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                 issues.append(f"Model escalation detected for subagent '{esc['cid']}': requested '{esc['requested']}', observed '{esc['actual']}'.")
         except (OSError, ValueError, json.JSONDecodeError):
             pass
-    return {"healthy": not issues and plugin_hooks.exists() and skill_file.exists(), "pluginHooksPresent": plugin_hooks.exists(), "modelTiers": get_model_tier_map(), "issues": issues}
+    tier_map, _, inherit_policy = get_model_runtime_config()
+    return {
+        "healthy": not issues and plugin_hooks.exists() and skill_file.exists(),
+        "pluginHooksPresent": plugin_hooks.exists(),
+        "modelTiers": tier_map,
+        "highReasoningInherit": inherit_policy,
+        "issues": issues,
+    }
 
 
 CLI_MODES = {"status", "reset", "activate", "deactivate"}

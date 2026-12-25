@@ -10,7 +10,7 @@ from guard.identity import (
     _allowed_roots, _bind_root_session_if_unset, _brain_dir_from_artifact, _command_stays_in_workspace,
     _get_subagent_type, _is_known_subagent, _is_root_orchestrator, _is_scratch_only_subagent,
     _is_strict_readonly_subagent, _is_within_allowed_roots, _load_active_session_state,
-    _preclaim_subagent_meta, _resolved_workspace_paths,
+    _preclaim_subagent_meta,
 )
 from guard.state_store import _get_circuit_breaker, _get_test_receipt, _save_state, state_transaction
 

@@ -54,7 +54,7 @@ Match your runtime's `define_subagent` casing (`snake_case` in Remote VMs: `name
 ### Cross-Model `swarm` vs. Remote VM Fallback
 
 - **Opt-In Cross-Model `swarm`**: When Antigravity `swarm` is available, call `swarm(action="models")` to inspect available models, spawn anonymous council workers (`proposer-a`, `proposer-b`, `proposer-c`, `judge-1`) via `swarm(action="add")` (using `workspace: "inherit"` for read-only/scratch proposals, or `"branch"`/`"share"` for isolated worktrees), and call `swarm(action="kill")` for any isolated `"branch"`/`"share"` worktrees before stopping (`workspace: "inherit"` swarm workers do not block `Stop`).
-- **Remote VM `invoke_subagent` Fallback**: When `swarm` is unavailable, fall back to `invoke_subagent` with `MODE: COUNCIL` (`research`/`council` proposers and a fresh `judge`, using `Model: "inherit"` and `Workspace: "inherit"` on Remote VMs).
+- **Remote VM `invoke_subagent` Fallback**: When `swarm` is unavailable, fall back to `invoke_subagent` with `MODE: COUNCIL` (`research`/`council` proposers and a fresh `judge`, passing `Workspace: "inherit"`, and explicit `Model: "pro"`/`"flash"` when root is Claude Opus on hookless Remote VMs or `Model: "inherit"` when root is Gemini).
 - **Receipts**: Neither `swarm`, `judge`, nor `council` completions auto-clear a dirty `test_receipt` — run a passing test or declared `EVAL_CMD:` after code edits.
 
 ### Blind Judging Rules & Grounded `SPEC_FILE:`
@@ -62,3 +62,24 @@ Match your runtime's `define_subagent` casing (`snake_case` in Remote VMs: `name
 - **Anonymize Proposals**: Never attribute model identities to proposals (e.g., `"Proposal A (Claude Opus)"`, `"Draft B by Gemini 4 Carbon"`, `"Claude Opus authored Proposal C"`) inside `judge` prompts, `swarm` judge briefs, or `swarm` council roster names (use anonymous IDs such as `proposer-a`, `proposer-b`, `proposer-c`, `judge-1`).
 - **Fresh Judge Thread**: Never reuse a `judge` via `send_message` after `mutation_epoch` changes; spawn a fresh `judge` via `invoke_subagent` for each judging round.
 - **Grounded Synthesis**: Present anonymized `Proposal A/B/C` drafts to `judge`, then synthesize the winning design into a grounded `SPEC_FILE:` (`<artifactDirectoryPath>/scratch/spec_<task>.md` containing `SIGNATURES`, `PITFALLS`/`INVARIANTS`, and `VERIFICATION` sections) before dispatching `implementer`.
+
+---
+
+## Cross-Family Specialist (`swarm`)
+
+Use **Cross-Family Specialist** when your daily root orchestrator is one model family (e.g., **Gemini Neon**) and you want a single targeted consultation from another frontier family (e.g., **Claude Opus 5.5**) without moving routine `implementer`/`scout`/`research` loops onto `swarm`. (For multi-proposal design voting, use `MODE: COUNCIL` instead of `MODE: SPECIALIST`.)
+
+### When to Use vs. Avoid
+
+- **Use `MODE: SPECIALIST` for**:
+  - **Adversarial cross-family review**: Pin one read-only Opus `swarm` reviewer (`workspace: "inherit"`, `REVIEW_LENS: security`, `ALLOWED_FILES: NONE`) on a high-risk diff alongside or after a Gemini `reviewer`.
+  - **Circuit-breaker escalation (`REPLAN:`)**: After `flash` fails twice and trips the circuit breaker, include `REPLAN: <rationale>` in a single `swarm(action="add")` brief to diagnose the root cause (read-only in `"inherit"`) or produce an isolated competing fix (`workspace: "branch"` / `"share"`).
+- **Do NOT use `swarm` for routine workers**: `invoke_subagent` is bounded to `inherit | flash_lite | flash | pro` and carries full `PreToolUse` `ALLOWED_FILES:`, `SPEC_FILE:`, read-only, and `Stop` report enforcement. Running routine edits or broad searches on an Opus `swarm` worker inverts token economics and bypasses subagent write/receipt guards.
+
+### Guard Rules & Contract
+
+- **`swarm`-Only Header**: `MODE: SPECIALIST` (alias `MODE: ESCALATION`) is accepted on `swarm(action="add")` and denied on `invoke_subagent`. Do not mix `MODE: SPECIALIST` with `COHORT:` or `COUNCIL_*` headers.
+- **Explicit Concrete Model & No Sharding**: Requires a non-empty concrete `model` from `swarm(action="models", all=true)` (e.g., `"claude-opus-5-5-high"`), and rejects sharded fan-out (`n > 1` or multi-`tasks`) to prevent accidental frontier worker fan-out. `swarm(action="model")` likewise cannot clear a specialist's model or collide with a same-family active `REVIEW_LENS:`.
+- **Read-Only Default & Mandatory Isolation for Edits**: Omit `ALLOWED_FILES:` or set `ALLOWED_FILES: NONE` for read-only reviews in `workspace: "inherit"`. Any `MODE: SPECIALIST` brief declaring mutable `ALLOWED_FILES:` must use `workspace: "branch"` or `"share"`. Non-specialist `inherit` `swarm` workers declaring `ALLOWED_FILES:` enforce bidirectional overlap checks against active `implementer`s (call `swarm(action="kill", name="<worker>")` to release).
+- **Cross-Family `REVIEW_LENS:` Parity**: A `swarm` specialist may share a `REVIEW_LENS:` (e.g., `security`) with an `invoke_subagent` `reviewer` (cross-family adversarial check), while duplicate `REVIEW_LENS:` across active same-invocation `swarm` workers on the **same** model family is blocked.
+- **Cleanup & Receipts**: Kill any `"branch"`/`"share"` specialist worktree via `swarm(action="kill")` before stopping. Because `swarm` completions never auto-clear a dirty `test_receipt`, run a passing root test command (or declared `EVAL_CMD:`) after merging any specialist patch.

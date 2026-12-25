@@ -54,6 +54,7 @@ Once `/philharmonic` is active, the main agent picks a workflow based on the siz
 | Independent modules | **Parallel Lanes** | Run multiple `implementer`s at the same time with non-overlapping file lists on `inherit`, or give each its own `"branch"`/`"share"` worktree. |
 | Hard optimization / low first-pass odds | **Best of N** | Spawn competing `implementer`s in `"branch"`/`"share"` worktrees with `MODE: BEST_OF_N`, shared `COHORT:`, and an objective `EVAL_CMD:` (each reports `SCORE:`). For > 5 candidates, use `run_workflow`. Full rules in `references/advanced_patterns.md`. |
 | Architecture / open-ended design | **Council of Models** | Collect independent drafts via `swarm` or `MODE: COUNCIL` (`research`/`council` proposers), let a blind `judge` pick a winner (`proposer-a`/`b`), write a spec, then build. Full rules in `references/advanced_patterns.md`. |
+| High-risk cross-family review / stuck loop | **Cross-Family Specialist (`swarm`)** | Keep a fast daily root (e.g., Gemini Neon) and summon one targeted frontier `swarm` specialist (e.g., Claude Opus 5.5) with `MODE: SPECIALIST` for adversarial review (`workspace: "inherit"`, read-only) or a 1-shot `REPLAN:` escalation (`workspace: "branch"`/`"share"` for patches). Full rules in `references/advanced_patterns.md`. |
 | Large diff or risky refactor | **Review Team** | Spawn parallel `reviewer`s, each with a different `REVIEW_LENS:` (e.g., `security-bypass`, `concurrency-and-state`), returning `APPROVE` or `REQUEST_CHANGES`. |
 
 ### Typical day-to-day flow
@@ -79,24 +80,30 @@ Custom agents (`scout`, `implementer`, `verifier`, `reviewer`, `judge`, `council
 | `reviewer` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only (`read_file`-only on local `agy`) | `inherit` | Focused review with a unique `REVIEW_LENS:` |
 | `judge` | `standard` / `frontier` / `inherit` (`flash` / `pro` / `inherit`) | Strict read-only (`read_file`-only on local `agy`) | `inherit` | Blind voting across anonymized Council drafts |
 
-### Remapping model tiers (e.g., `flash` / `flash_lite` → `hydrogen` or future renames)
+### Remapping model tiers & cross-family orchestration (Opus root / Neon root)
 
-Internally, the guard enforces stable capability tiers (`lite`, `standard`, `frontier`, `inherit`) and resolves them to runtime wire model names at the `invoke_subagent` boundary via `.agents/plugins/philharmonic_orchestra/models.json` and optional `PHILHARMONIC_MODEL_*` environment variables (highest precedence):
+Internally, the guard enforces stable capability tiers (`lite`, `standard`, `frontier`, `inherit`) and resolves them to runtime wire model names at the `invoke_subagent` boundary via `.agents/plugins/philharmonic_orchestra/models.json` and optional `PHILHARMONIC_MODEL_*` / `PHILHARMONIC_HIGH_REASONING_INHERIT` environment variables (highest precedence):
 
 ```bash
 # Example: collapse both lite and standard tiers to "hydrogen" once agy exposes it
 export PHILHARMONIC_MODEL_LITE=hydrogen
 export PHILHARMONIC_MODEL_STANDARD=hydrogen
+# Control explicit Model="inherit" on verifier/reviewer/judge/council (default: "auto")
+# auto: rewrites explicit "inherit" -> frontier ("pro") when root is a third-party frontier model (e.g., Claude Opus)
+# off: keep "inherit" as-is | standard: rewrite to flash | frontier: always rewrite to pro
+# export PHILHARMONIC_HIGH_REASONING_INHERIT=auto
 # Optional: remap frontier or supply bulk JSON overrides
 # export PHILHARMONIC_MODEL_FRONTIER=carbon
 # export PHILHARMONIC_MODEL_TIERS='{"lite":"hydrogen","standard":"hydrogen"}'
 # export PHILHARMONIC_MODEL_ALIASES='{"legacy_fast":"lite"}'
-# export PHILHARMONIC_MODEL_BRAND_TOKENS='helium,quartz'
+# export PHILHARMONIC_MODEL_BRAND_TOKENS='quartz'
 ```
 
-- **Many-to-one collapse safe**: Each subagent persists both its wire `model` and canonical `model_tier` in state, so collapsing `lite` and `standard` onto the same wire model (e.g., `"hydrogen"`) still blocks sending code edits or `> 3`-rule tasks to `lite`-tier workers (`scout` and downgraded read-only `research`).
-- **Automatic blind-judge protection**: Configured custom wire model names and `brand_tokens` are automatically folded into Council worker-name and blind-judge leak detection.
-- **Runtime enum note**: Wire model values must match what your `agy` build accepts in the `invoke_subagent` `Model` enum (`orchestrator_guard.py status` and `doctor` display and validate the active `modelTiers`).
+- **Opus as root orchestrator**: Prefer standalone Claude Opus 5.5 rather than double-nesting Antigravity's built-in `Orchestrator`. Standard workers (`scout`/`research`/`implementer`) automatically route to `flash_lite`/`flash`; on high-reasoning roles (`verifier`/`reviewer`/`judge`/`council`), `high_reasoning_inherit: "auto"` rewrites explicit `Model: "inherit"` to `frontier` (`"pro"`, giving cross-family Gemini review instead of silent Opus fan-out), while `PHILHARMONIC_HIGH_REASONING_INHERIT=off|standard|frontier` lets you customize it. On hookless Remote VMs, pass explicit `Model: "flash"`/`"pro"` when root is Opus.
+- **Neon as root + selective Opus `swarm` specialist**: Because `invoke_subagent` only accepts tier enums (`inherit | flash_lite | flash | pro`), use `swarm(action="add", model="claude-opus-5-5-high")` with `MODE: SPECIALIST` for targeted cross-family reviews or 1-shot `REPLAN:` escalations rather than general worker loops.
+- **Many-to-one collapse safe**: Each subagent persists both its wire `model` and canonical `model_tier` in state, so collapsing `lite` and `standard` onto the same wire model (e.g., `"hydrogen"` or `"helium"`) still blocks sending code edits or `> 3`-rule tasks to `lite`-tier workers (`scout` and downgraded read-only `research`).
+- **Automatic blind-judge protection**: Built-in codenames (`carbon`, `neon`, `argon`, `hydrogen`, `helium`, `opus`, `sonnet`, `haiku`, `fable`), configured custom wire model names, and `brand_tokens` are automatically folded into Council worker-name and blind-judge leak detection.
+- **Runtime enum note**: Wire model values must match what your `agy` build accepts in the `invoke_subagent` `Model` enum (`orchestrator_guard.py status` and `doctor` display and validate the active `modelTiers` and `highReasoningInherit` policy, and `modelAudit` flags silent escalations across `lite`/`standard` subagents without false-flagging explicitly remapped standard wires).
 
 ### What the guard actually blocks and allows
 
@@ -118,7 +125,7 @@ Pass headers one per line when calling `invoke_subagent` or `send_message`:
 TASK: <one-sentence goal>
 ALLOWED_FILES: <comma-separated file paths on one line, or NONE>
 REVIEW_LENS: <required for reviewer, e.g. security-bypass | edge-cases>
-MODE: BEST_OF_N | COUNCIL
+MODE: BEST_OF_N | COUNCIL | SPECIALIST
 COHORT: <cohort id for Best-of-N>
 COUNCIL_ID: <council id>
 COUNCIL_ROLE: proposer | judge | synthesizer
@@ -143,8 +150,8 @@ NOTES: <summary (VERDICT: ... or SCORE: ..., up to 10 `- ` bullets, <= 2400 char
 Quick rules that trip people up:
 - **`ALLOWED_FILES:` must be on one comma-separated line** — multi-line YAML bullet lists are ignored by the header parser.
 - **`SPEC_FILE:` needs three sections** (synonyms accepted): `SIGNATURES` (`API`, `INTERFACES`, `CONTRACTS`), `PITFALLS`/`INVARIANTS` (`EDGE CASES`, `RISKS`, `CONSTRAINTS`), and `VERIFICATION` (`TESTS`, `TESTING`, `ACCEPTANCE`).
-- **Direct final-response delivery**: Subagents must deliver their final `STATUS:` report in their final assistant response (`<= 2400` chars) and must not split payload data into `send_message` followed by final text.
-- **Anonymous Councils**: Never mention model/provider names (`claude`, `gpt`, `gemini`, `flash`, `hydrogen`, `carbon`, `neon`, `argon`, or configured custom model names) inside `judge` prompts, `swarm` briefs, or council roster names (`proposer-a`, `judge-1` are fine).
+- **Direct final-response delivery**: Subagents must start directly with `STATUS:` (no preamble), deliver their final `STATUS:` report in their final assistant response (`<= 2400` chars), and must not split payload data into `send_message` followed by final text.
+- **Anonymous Councils**: Never mention model/provider names (`claude`, `gpt`, `gemini`, `flash`, `helium`, `hydrogen`, `carbon`, `neon`, `argon`, or configured custom model names) inside `judge` prompts, `swarm` briefs, or council roster names (`proposer-a`, `judge-1` are fine).
 - **Failure reports**: `implementer` `BLOCKED`/`FAILED` reports require both a reason and a `file://.../*.log` link; read-only and scratch roles only need a short explanation. `scout` can reply with just `STATUS:` and `NOTES:`.
 
 ---

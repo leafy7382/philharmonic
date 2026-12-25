@@ -40,7 +40,15 @@ NOTES: <one sentence stating findings or blocker details>
 
 class TestOrchestratorGuard(unittest.TestCase):
     def setUp(self) -> None:
+        import os
+        from unittest import mock
+
+        env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("PHILHARMONIC_HIGH_REASONING_INHERIT", None)
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.artifact_dir = self.temp_dir.name
         self.base_payload = {
             "conversationId": "6c0f93da-2912-400b-9b41-a46eacc1bfa3",
@@ -50,9 +58,6 @@ class TestOrchestratorGuard(unittest.TestCase):
             "invocationNum": 1,
             "executionNum": 1,
         }
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
 
     def _payload(
         self,
@@ -6528,6 +6533,340 @@ class TestOrchestratorGuard(unittest.TestCase):
             for bad_cmd in sub_denied_mut_git:
                 res_bad = self._pre("run_command", {"CommandLine": bad_cmd}, cid=cid, base=root_p)
                 self.assertEqual(res_bad["decision"], "deny", f"{tname} must deny {bad_cmd!r}: {res_bad}")
+
+    def test_opus_root_high_reasoning_inherit_policy_and_pre_invocation_fallback(self) -> None:
+        import os
+        from unittest import mock
+        import guard.model_tiers as mt
+
+        opus_p = self._brain_payload("opus-root-01", lastUserInput="/philharmonic opus orchestrator")
+        opus_p["modelName"] = "Claude Opus 5.5 (High)"
+        orchestrator_guard._cli_activate(opus_p)
+
+        review_prompt = (
+            "TASK: Audit auth checks.\nREVIEW_LENS: security\nRULES:\n1. Read `auth.py`.\n2. Check boundaries.\n"
+            "REPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: ok\nNOTES: VERDICT: APPROVE\n"
+        )
+        council_prompt = (
+            "MODE: COUNCIL\nCOUNCIL_ID: c-opus\nCOUNCIL_ROLE: proposer\nTASK: Draft cache architecture.\n"
+            "RULES:\n1. Inspect cache.\n2. Propose design.\nREPORT FORMAT:\nSTATUS: COMPLETED\nFILES_CHANGED: NONE\nVERIFICATION: ok\nNOTES: done\n"
+        )
+
+        # 1. Default policy ('auto'): Opus display-name root rewrites explicit inherit -> pro (cross-family frontier)
+        for idx, (tname, prompt) in enumerate((
+            ("verifier", review_prompt),
+            ("reviewer", review_prompt),
+            ("judge", f"MODE: COUNCIL\nCOUNCIL_ID: c-opus\nCOUNCIL_ROLE: judge\n{review_prompt}"),
+            ("research", council_prompt),
+            ("council", council_prompt),
+        )):
+            res = self._pre("invoke_subagent", self._sub_args(tname, f"Opus-{tname}", "inherit", prompt), call_id=f"op_inh_{idx}", base=opus_p)
+            self.assertEqual(res["decision"], "allow", f"Failed for {tname}: {res}")
+            self.assertEqual(res.get("overwrite", {}).get("Model"), "pro", f"Expected pro rewrite for {tname}: {res}")
+
+        # Explicit pro stays untouched; omitted Model still defaults to standard (flash)
+        res_pro = self._pre("invoke_subagent", self._sub_args("verifier", "Opus-Pro", "pro", review_prompt), call_id="op_pro", base=opus_p)
+        self.assertEqual(res_pro, {"decision": "allow"})
+        res_omit = self._pre("invoke_subagent", self._sub_args("verifier", "Opus-Omit", prompt=review_prompt), call_id="op_omit", base=opus_p)
+        self.assertEqual(res_omit["overwrite"]["Model"], "flash")
+
+        # 2. PreInvocation persists root_model_name so PreToolUse without modelName still detects Opus root
+        wire_opus_p = self._brain_payload("opus-root-wire", lastUserInput="/philharmonic opus wire")
+        wire_opus_p["modelName"] = "claude-opus-5-5-high"
+        orchestrator_guard._cli_activate(wire_opus_p)
+        self._pre_inv(base=wire_opus_p)
+        self.assertEqual(self._load_st(wire_opus_p).get("root_model_name"), "claude-opus-5-5-high")
+        no_mn_p = dict(wire_opus_p)
+        no_mn_p.pop("modelName", None)
+        res_fb = self._pre("invoke_subagent", self._sub_args("verifier", "Opus-Fallback", "inherit", review_prompt), call_id="op_fb", base=no_mn_p)
+        self.assertEqual(res_fb["decision"], "allow")
+        self.assertEqual(res_fb["overwrite"]["Model"], "pro")
+
+        # 3. Gemini roots (including gemini-pro-orchestrator*) keep inherit untouched under auto
+        for idx, g_model in enumerate(("Gemini 4 Neon (High)", "gemini-pro-orchestrator", "gemini-pro-orchestrator-neon")):
+            gp = self._brain_payload(f"gem-root-{idx}", lastUserInput="/philharmonic gemini root")
+            gp["modelName"] = g_model
+            orchestrator_guard._cli_activate(gp)
+            self.assertFalse(mt.is_third_party_frontier_model(g_model))
+            res_g = self._pre("invoke_subagent", self._sub_args("verifier", f"Gem-{idx}", "inherit", review_prompt), call_id=f"gem_inh_{idx}", base=gp)
+            self.assertEqual(res_g, {"decision": "allow"}, f"Gemini root {g_model} should keep inherit: {res_g}")
+
+        # 4. Env overrides: off keeps inherit on Opus; standard rewrites to flash; frontier rewrites Gemini inherit to pro
+        with mock.patch.dict(os.environ, {"PHILHARMONIC_HIGH_REASONING_INHERIT": "off"}, clear=False):
+            self.assertEqual(
+                self._pre("invoke_subagent", self._sub_args("verifier", "Opus-Off", "inherit", review_prompt), call_id="op_off", base=opus_p),
+                {"decision": "allow"},
+            )
+            self.assertEqual(orchestrator_guard._cli_status(opus_p)["highReasoningInherit"], "off")
+            self.assertEqual(orchestrator_guard._cli_doctor()["highReasoningInherit"], "off")
+
+        with mock.patch.dict(os.environ, {"PHILHARMONIC_HIGH_REASONING_INHERIT": "standard"}, clear=False):
+            res_std = self._pre("invoke_subagent", self._sub_args("verifier", "Opus-Std", "inherit", review_prompt), call_id="op_std", base=opus_p)
+            self.assertEqual(res_std["overwrite"]["Model"], "flash")
+
+        with mock.patch.dict(os.environ, {"PHILHARMONIC_HIGH_REASONING_INHERIT": "frontier"}, clear=False):
+            res_fr = self._pre("invoke_subagent", self._sub_args("verifier", "Argon-Fr", "inherit", review_prompt), call_id="arg_fr")
+            self.assertEqual(res_fr["overwrite"]["Model"], "pro")
+
+        with mock.patch.dict(os.environ, {"PHILHARMONIC_HIGH_REASONING_INHERIT": "bogus"}, clear=False):
+            doc_bad = orchestrator_guard._cli_doctor()
+            self.assertFalse(doc_bad["healthy"])
+            self.assertTrue(any("high_reasoning_inherit" in iss for iss in doc_bad["issues"]))
+
+    def test_model_family_aliases_no_infer_leak_and_helium_blind_judge(self) -> None:
+        import os
+        from unittest import mock
+        import guard.model_tiers as mt
+
+        root_p = self._brain_payload("root-family-aliases", lastUserInput="/philharmonic family aliases")
+        orchestrator_guard._cli_activate(root_p)
+
+        # 1. Frontier aliases & versioned IDs denied on standard implementer, mapped to pro on verifier
+        for idx, frontier_id in enumerate(("opus", "claude-opus-5-5-high", "gemini-4-neon-xhigh", "gemini-pro-orchestrator-neon")):
+            res_deny = self._pre("invoke_subagent", self._sub_args("implementer", f"BadImpl-{idx}", frontier_id), call_id=f"fam_deny_{idx}", base=root_p)
+            self.assertEqual(res_deny["decision"], "deny", f"Expected deny for {frontier_id}: {res_deny}")
+            res_ver = self._pre("invoke_subagent", self._sub_args("verifier", f"GoodVer-{idx}", frontier_id), call_id=f"fam_ver_{idx}", base=root_p)
+            self.assertEqual(res_ver["decision"], "allow")
+            self.assertEqual(res_ver["overwrite"]["Model"], "pro")
+
+        # 2. Standard & lite family IDs rewrite cleanly to flash / flash_lite (flash-lite checked before flash)
+        for idx, std_id in enumerate(("helium", "sonnet", "claude-sonnet-5-5-medium", "gemini-3.8-flash-tiered", "gemini-helium-high")):
+            res_std = self._pre("invoke_subagent", self._sub_args("implementer", f"StdImpl-{idx}", std_id), call_id=f"fam_std_{idx}", base=root_p)
+            self.assertEqual(res_std["decision"], "allow")
+            self.assertEqual(res_std["overwrite"]["Model"], "flash")
+
+        for idx, lite_id in enumerate(("haiku", "claude-haiku-4-5", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite")):
+            res_lite = self._pre("invoke_subagent", self._sub_args("scout", f"LiteScout-{idx}", lite_id), call_id=f"fam_lite_{idx}", base=root_p)
+            self.assertEqual(res_lite["decision"], "allow")
+            self.assertEqual(res_lite["overwrite"]["Model"], "flash_lite")
+
+        # 3. P0 #1 regression: family matching must NOT leak into infer_subagent_tier (scout stays lite!)
+        self.assertEqual(mt.infer_subagent_tier("gemini-4-hydrogen-low", "scout"), "lite")
+        scout_cid = "scout-hyd-low-01"
+        self._reg_sub("scout", scout_cid, "gemini-4-hydrogen-low", payload=root_p)
+        res_msg_deny = self._pre("send_message", {"Recipient": scout_cid, "Message": "Edit src/app.py."}, base=root_p)
+        self.assertEqual(res_msg_deny["decision"], "deny")
+
+        # 4. Helium is built-in protected for blind judging without env overrides; truly unknown codenames still extract dynamically
+        def _judge(prompt: str, cid: str) -> Dict[str, Any]:
+            return self._pre(
+                "invoke_subagent",
+                self._sub_args("judge", "Blind Judge", "pro", f"MODE: COUNCIL\nCOUNCIL_ID: c-he\nCOUNCIL_ROLE: judge\n{prompt}"),
+                call_id=cid,
+                base=root_p,
+            )
+
+        for idx, leak in enumerate((
+            "Proposal A (Helium) vs Proposal B.",
+            "Compare [helium] vs [opus].",
+            "Review scratch/proposal_helium.md.",
+        )):
+            res_he = _judge(leak, f"he_builtin_{idx}")
+            self.assertEqual(res_he["decision"], "deny", f"Helium should be built-in blocked: {leak!r}")
+        res_sw_he = self._pre(
+            "swarm",
+            {"action": "add", "name": "proposer-helium", "brief": "MODE: COUNCIL\nCOUNCIL_ID: c-he\nCOUNCIL_ROLE: proposer\nDraft."},
+            call_id="sw_he_builtin",
+            base=root_p,
+        )
+        self.assertEqual(res_sw_he["decision"], "deny")
+
+        with mock.patch.dict(os.environ, {"PHILHARMONIC_MODEL_STANDARD": "gemini-5-xenon"}, clear=False):
+            self.assertEqual(_judge("Proposal A (Xenon) vs Proposal B.", "xenon_dyn")["decision"], "deny")
+
+    def test_cli_model_escalation_audit_expanded_and_remapped_wires(self) -> None:
+        root_dir = "esc_expanded/brain"
+        parent_p = self._brain_payload("23232323-2323-4232-8232-232323232323", root=root_dir, lastUserInput="/philharmonic audit expanded")
+        orchestrator_guard._cli_activate(parent_p)
+
+        def _write_tr(cid: str, actual_model: str) -> None:
+            logs_dir = Path(self.artifact_dir) / root_dir / cid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "transcript.jsonl").write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "model": actual_model, "content": "ok"}) + "\n",
+                encoding="utf-8",
+            )
+
+        # Standard flash workers silently escalated to sonnet, carbon, argon, max, opus, helium-tiered-high -> all caught
+        esc_cases = (
+            ("esc-opus", "flash", "standard", "claude-opus-5-5-high"),
+            ("esc-sonnet", "flash", "standard", "claude-sonnet-5-5-medium"),
+            ("esc-carbon", "flash", "standard", "gemini-4-carbon-high"),
+            ("esc-argon", "flash", "standard", "gemini-4-argon-high"),
+            ("esc-max", "flash", "standard", "gemini-helium-max"),
+            ("esc-he-tiered", "helium", "standard", "gemini-helium-tiered-high"),
+            ("esc-sonnet-max", "claude-sonnet-5-5-medium", "standard", "claude-sonnet-5-5-max"),
+            ("esc-sonnet-opus", "claude-sonnet-5-5-medium", "standard", "claude-opus-5-5-high"),
+        )
+        # Non-escalated cases (including explicitly remapped standard wires containing sonnet/xhigh!)
+        ok_cases = (
+            ("ok-he", "helium", "standard", "gemini-helium-high"),
+            ("ok-sonnet-same", "claude-sonnet-5-5-medium", "standard", "claude-sonnet-5-5-medium"),
+            ("ok-he-xhigh-same", "gemini-helium-xhigh", "standard", "gemini-helium-xhigh"),
+            ("ok-flash-lite", "flash_lite", "lite", "gemini-3.5-flash-lite"),
+        )
+        for cid, req, tier, actual in esc_cases + ok_cases:
+            orchestrator_guard.register_subagent(parent_p, cid, "implementer", req, model_tier=tier)
+            _write_tr(cid, actual)
+
+        audit = orchestrator_guard._cli_status(parent_p)["modelAudit"]
+        self.assertEqual(audit["checked"], len(esc_cases) + len(ok_cases))
+        flagged_cids = {e["cid"] for e in audit["escalations"]}
+        self.assertEqual(flagged_cids, {c[0] for c in esc_cases})
+
+        # Removing escalated entries restores doctor healthy=True even with remapped sonnet/xhigh standard wires
+        st = self._load_st(parent_p)
+        for cid, _, _, _ in esc_cases:
+            st["subagents"].pop(cid, None)
+        orchestrator_guard._save_state(parent_p, st)
+        self.assertEqual(orchestrator_guard._cli_status(parent_p)["modelAudit"]["escalations"], [])
+        self.assertTrue(orchestrator_guard._cli_doctor(parent_p)["healthy"])
+
+    def test_cross_family_swarm_specialist_and_bidirectional_conflicts(self) -> None:
+        root_p = self._brain_payload("neon-root-spec", lastUserInput="/philharmonic specialist")
+        root_p["modelName"] = "Gemini 4 Neon (High)"
+        orchestrator_guard._cli_activate(root_p)
+
+        def _add(name: str, brief: str, cid: str, inv: int = 1, **kw: Any) -> Dict[str, Any]:
+            return self._pre("swarm", {"action": "add", "name": name, "brief": brief, **kw}, call_id=cid, base=root_p, invocationNum=inv)
+
+        # 1. MODE: SPECIALIST (and alias ESCALATION) denied on invoke_subagent
+        for idx, hdr in enumerate(("MODE: SPECIALIST", "MODE: ESCALATION")):
+            res_inv = self._pre(
+                "invoke_subagent",
+                self._sub_args("reviewer", "BadSpec", "pro", f"{hdr}\nREVIEW_LENS: security\n{VALID_PROMPT}"),
+                call_id=f"inv_spec_{idx}",
+                base=root_p,
+            )
+            self.assertEqual(res_inv["decision"], "deny")
+            self.assertIn("MODE: SPECIALIST is only supported on swarm", res_inv["reason"])
+
+        # 2. MODE: SPECIALIST validation on swarm(action="add"): concrete model, no sharding, isolated edits, no council mix
+        for res, snippet in (
+            (_add("spec-1", "MODE: SPECIALIST\nREVIEW_LENS: security\nAudit diff.", "sw_sp_nm"), "concrete 'model'"),
+            (_add("spec", "MODE: SPECIALIST\nAudit diff.", "sw_sp_sh", n=2, model="claude-opus-5-5-high"), "do not shard"),
+            (_add("spec-mut", "MODE: SPECIALIST\nALLOWED_FILES: src/a.py\nFix bug.", "sw_sp_mut_inh", model="claude-opus-5-5-high", workspace="inherit"), "isolated workspace='branch' or workspace='share'"),
+            (_add("spec-mix", "MODE: SPECIALIST\nCOUNCIL_ID: c-1\nAudit.", "sw_sp_mix", model="claude-opus-5-5-high"), "Conflicting mode headers"),
+        ):
+            self.assertEqual(res["decision"], "deny")
+            self.assertIn(snippet, res["reason"])
+
+        # 3. Cross-family REVIEW_LENS parity (Gemini invoke_subagent reviewer + Opus swarm specialist allowed!)
+        self._reg_sub("reviewer", "gem-rev-1", "pro", payload=root_p, status="active", review_lens="security")
+        self.assertEqual(
+            _add("opus-sec", "MODE: SPECIALIST\nREVIEW_LENS: security\nALLOWED_FILES: NONE\nAudit security.", "sw_x_rev", model="claude-opus-5-5-high", workspace="inherit")["decision"],
+            "allow",
+        )
+
+        # Same-family duplicate REVIEW_LENS on swarm denied with kill hint; same-name retry or different family allowed
+        res_dup_fam = _add("opus-sec-2", "MODE: SPECIALIST\nREVIEW_LENS: security\nAudit security again.", "sw_dup_fam", model="claude-opus-5-5-medium", workspace="inherit")
+        self.assertEqual(res_dup_fam["decision"], "deny")
+        self.assertIn("swarm(action='kill', name='opus-sec')", res_dup_fam["reason"])
+
+        # Same-name retry/re-add does NOT self-collide
+        self.assertEqual(
+            _add("opus-sec", "MODE: SPECIALIST\nREVIEW_LENS: security\nRetry audit.", "sw_retry_self", model="claude-opus-5-5-high", workspace="inherit")["decision"],
+            "allow",
+        )
+        # Different model family on same lens allowed; model repointing onto conflicting family denied; empty model denied
+        self.assertEqual(
+            _add("neon-sec", "MODE: SPECIALIST\nREVIEW_LENS: security\nCross-check.", "sw_neon_sec", model="gemini-4-neon-high", workspace="inherit")["decision"],
+            "allow",
+        )
+        self.assertEqual(self._pre("swarm", {"action": "model", "name": "neon-sec", "model": "claude-opus-5-5-medium"}, base=root_p)["decision"], "deny")
+        self.assertEqual(self._pre("swarm", {"action": "model", "name": "neon-sec", "model": ""}, base=root_p)["decision"], "deny")
+        # Killing opus-sec releases the lens conflict
+        self.assertEqual(self._pre("swarm", {"action": "kill", "name": "opus-sec"}, base=root_p)["decision"], "allow")
+        self.assertEqual(
+            _add("opus-sec-2", "MODE: SPECIALIST\nREVIEW_LENS: security\nAudit after kill.", "sw_after_kill", model="claude-opus-5-5-medium", workspace="inherit")["decision"],
+            "allow",
+        )
+        # Advancing invocationNum ensures forgotten inherit swarm workers do not stick across turns
+        self.assertEqual(
+            _add("opus-sec-next", "MODE: SPECIALIST\nREVIEW_LENS: security\nNext turn audit.", "sw_next_inv", inv=2, model="claude-opus-5-5-high", workspace="inherit")["decision"],
+            "allow",
+        )
+
+        # 4. Isolated branch specialist allowed + Stop gate + REPLAN circuit-breaker reset
+        st_cb = self._load_st(root_p)
+        cb = orchestrator_guard._get_circuit_breaker(st_cb, root_p)
+        cb["tripped"], cb["failure_streak"], cb["last_error"] = True, 2, "pytest failed twice"
+        orchestrator_guard._save_state(root_p, st_cb)
+        self.assertEqual(
+            _add("opus-fix", "MODE: ESCALATION\nREPLAN: Escalate race condition to Opus specialist.\nALLOWED_FILES: src/race.py\nPropose patch.", "sw_esc_fix", inv=2, model="claude-opus-5-5-high", workspace="branch")["decision"],
+            "allow",
+        )
+        self.assertFalse(orchestrator_guard._get_circuit_breaker(self._load_st(root_p), root_p)["tripped"])
+        self.assertEqual(self._stop(base=root_p, invocationNum=2, executionNum=1)["decision"], "continue")
+        self.assertEqual(self._pre("swarm", {"action": "kill", "name": "opus-fix"}, base=root_p, invocationNum=2)["decision"], "allow")
+        self.assertEqual(self._stop(base=root_p, invocationNum=2, executionNum=2)["decision"], "allow")
+
+        # 5. Bidirectional ALLOWED_FILES conflict between inherit swarm worker and implementer (+ send_message)
+        self.assertEqual(
+            _add("sw-writer", "ALLOWED_FILES: src/shared.py\nEdit shared module.", "sw_w_inh", inv=3, model="gemini-4-hydrogen-high", workspace="inherit")["decision"],
+            "allow",
+        )
+        # Sharded same-call workers do not self-collide
+        self.assertEqual(
+            _add("sw-shard", "ALLOWED_FILES: src/shard.py\nRun shard.", "sw_sh_inh", inv=3, tasks=["t1", "t2"], workspace="inherit")["decision"],
+            "allow",
+        )
+        res_impl_ov = self._pre(
+            "invoke_subagent",
+            self._sub_args("implementer", "ImplOverlap", "flash", "ALLOWED_FILES: src/shared.py\n" + VALID_PROMPT),
+            call_id="imp_ov_sw",
+            base=root_p,
+            invocationNum=3,
+        )
+        self.assertEqual(res_impl_ov["decision"], "deny")
+        self.assertIn("swarm(action='kill', name='sw-writer')", res_impl_ov["reason"])
+
+        self._reg_sub("implementer", "idle-impl-1", "flash", payload=root_p, allowed_files=["src/shared.py"], status="completed")
+        res_msg_ov = self._pre("send_message", {"Recipient": "idle-impl-1", "Message": "Update src/shared.py."}, base=root_p, invocationNum=3)
+        self.assertEqual(res_msg_ov["decision"], "deny")
+        self.assertIn("swarm(action='kill', name='sw-writer')", res_msg_ov["reason"])
+
+        # Killing sw-writer releases both; active inherit implementer also blocks a later inherit swarm worker
+        self.assertEqual(self._pre("swarm", {"action": "kill", "name": "sw-writer"}, base=root_p, invocationNum=3)["decision"], "allow")
+        self.assertEqual(
+            self._pre(
+                "invoke_subagent",
+                self._sub_args("implementer", "ImplNowFree", "flash", "ALLOWED_FILES: src/shared.py\n" + VALID_PROMPT),
+                call_id="imp_free_sw",
+                base=root_p,
+                invocationNum=3,
+            )["decision"],
+            "allow",
+        )
+        res_sw_ov_impl = _add("sw-writer-2", "ALLOWED_FILES: src/shared.py\nEdit shared module again.", "sw_ov_imp", inv=3, workspace="inherit")
+        self.assertEqual(res_sw_ov_impl["decision"], "deny")
+        self.assertIn("Overlapping ALLOWED_FILES", res_sw_ov_impl["reason"])
+
+        # 6. Active swarm conflict window uses SWARM_WORKER_TTL_SECONDS (still enforced at 300s, expires past TTL)
+        import time as _time
+        import guard.constants as _gc
+
+        st_ttl = self._load_st(root_p)
+        st_ttl["swarm_workers"]["opus-sec-next"]["spawned_at"] = _time.time() - 300
+        orchestrator_guard._save_state(root_p, st_ttl)
+        self.assertEqual(
+            _add("opus-sec-ttl-1", "MODE: SPECIALIST\nREVIEW_LENS: security\nStill within 30m TTL.", "sw_ttl_in", inv=2, model="claude-opus-5-5-medium", workspace="inherit")["decision"],
+            "deny",
+        )
+        st_ttl = self._load_st(root_p)
+        st_ttl["swarm_workers"]["opus-sec-next"]["spawned_at"] = _time.time() - (_gc.SWARM_WORKER_TTL_SECONDS + 10)
+        orchestrator_guard._save_state(root_p, st_ttl)
+        self.assertEqual(
+            _add("opus-sec-ttl-2", "MODE: SPECIALIST\nREVIEW_LENS: security\nExpired past TTL.", "sw_ttl_out", inv=2, model="claude-opus-5-5-medium", workspace="inherit")["decision"],
+            "allow",
+        )
+
+        # 7. Subagent PreInvocation isolation reminder includes no-preamble STATUS cue
+        sub_p = self._brain_payload("sub-no-preamble-1", root="neon_spec_sub/brain")
+        self._reg_sub("verifier", "sub-no-preamble-1", "pro", payload=sub_p, status="active")
+        orchestrator_guard._cli_activate(sub_p)
+        rem = self._pre_inv(base=sub_p)
+        self.assertIn("start directly with STATUS: (no preamble)", rem["injectSteps"][0]["ephemeralMessage"])
 
 
 if __name__ == "__main__":

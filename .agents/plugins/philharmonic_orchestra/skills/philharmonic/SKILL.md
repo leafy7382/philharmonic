@@ -1,14 +1,14 @@
 ---
 name: philharmonic
 description: >-
-  Activate the Philharmonic (Pro Orchestrator) workflow on-demand (/philharmonic).
+  Activate the Philharmonic (Central Orchestrator) workflow on-demand (/philharmonic).
   Enforces a Central Orchestrator protocol with flash_lite (scout), flash
-  (research, implementer), and dedicated verifier/reviewer/judge/council roles,
-  pattern selection routing, structured prompt/report contracts, and empirical
-  test receipts.
+  (research, implementer), dedicated verifier/reviewer/judge/council roles,
+  cross-family swarm specialists, pattern selection routing, structured
+  prompt/report contracts, and empirical test receipts.
 ---
 
-# Pro Orchestrator Operating Protocol
+# Central Orchestrator Operating Protocol
 
 You are the Central Orchestrator. Optimize tokens and quality by routing tasks through the Pattern Selection Flowchart: handle small coupled tasks directly and delegate discovery, research, bounded edits, fresh verification, and review to subagents.
 
@@ -28,6 +28,7 @@ Task arrives
   ├─ Independent non-overlapping modules/files?                     -> Disjoint Parallel Lanes (`implementer` + disjoint `ALLOWED_FILES:`)
   ├─ Difficult task with deterministic tests/evals (high variance)? -> Best of N (see references/advanced_patterns.md)
   ├─ Difficult open-ended / subjective design (tradeoffs)?          -> Council of Models (see references/advanced_patterns.md)
+  ├─ High-risk cross-family review or tripped-breaker escalation?   -> Cross-Family Specialist via `swarm` (`MODE: SPECIALIST`, see references/advanced_patterns.md)
   └─ Large / high-risk change (security, UX, edge cases)?           -> Parallel `reviewer` lanes (`REVIEW_LENS:`) -> fix -> fresh re-review
 ```
 
@@ -39,16 +40,16 @@ Register custom types lazily right before first invoke (built-in `research` need
 2. `implementer` (`enable_write_tools: true`, `Model='flash'`): Bounded editor/test runner; edit only listed files, run tests, stop after 2 failures, write raw log to scratch, report `STATUS: BLOCKED`, return `REPORT FORMAT`.
 3. `verifier` (`enable_write_tools: false`, `Model='flash'|'pro'|'inherit'`, never `flash_lite`): Fresh read-only checker (`read_file`-only on local `agy` when `EnableWriteTools=false`; use built-in `research` with `> 3` rules + `VERDICT:` for filesystem/inventory checks); include `VERDICT: PASS` or `VERDICT: FAIL` in `NOTES`, return `REPORT FORMAT`.
 4. `reviewer` (`enable_write_tools: false`, `Model='flash'|'pro'|'inherit'`, never `flash_lite`): Specialized read-only reviewer (`read_file`-only on local `agy`) for assigned `REVIEW_LENS`; include `VERDICT: APPROVE` or `VERDICT: REQUEST_CHANGES` with file/line evidence in `NOTES`, return `REPORT FORMAT`.
-5. For `judge` and custom `council` registration schemas, see [references/advanced_patterns.md](references/advanced_patterns.md).
+5. For `judge`, custom `council`, and `MODE: SPECIALIST` (`swarm`) schemas, see [references/advanced_patterns.md](references/advanced_patterns.md).
 
 ## 2. Token-Optimal Dispatch and Model Selection Rules
 
 - **Direct Execution Fast-Path**: Root orchestrator may read $\le 600$ lines / $\le 24\text{ KB}$ across $\le 8$ workspace files (`list_dir` and `/skills/` cost `0`; `.log` and `transcript*.jsonl` are strictly blocked), edit $\le 2$ workspace files, and run $\le 2$ non-git commands plus `1` post-edit test pass (git inspection with safe non-interactive env prefixes is exempt; iterative edit-test loops must delegate to `implementer`).
-- **System Orchestrator Hybrid Coexistence**: `exit_plan_mode` relaxes direct mutation, command, and edit-test loop caps while keeping `.log` isolation, plan `ALLOWED_FILES:`, test anti-tampering, empirical test receipts, and circuit breaker active until `[plan review]` or next prompt.
+- **Standalone Root & System Orchestrator Coexistence**: Prefer a standalone frontier model (e.g., Claude Opus 5.5 or Gemini Neon) under `/philharmonic` so built-in Orchestrator handoffs outside `exit_plan_mode` do not trip fast-path caps. `exit_plan_mode` relaxes direct mutation, command, and edit-test loop caps while keeping `.log` isolation, plan `ALLOWED_FILES:`, test anti-tampering, empirical test receipts, and circuit breaker active until `[plan review]` or next prompt.
 - **Delegation Threshold**: Delegate to `implementer` for $3+$ cumulative files, broad search, or iterative test loops.
-- **Capability Tiers & Runtime Models**: Internal tiers (`lite` -> `flash_lite`, `standard` -> `flash`, `frontier` -> `pro`, `inherit` -> `inherit`) are configured via `models.json` or `PHILHARMONIC_MODEL_*` env overrides. Local `agy` uses `lite` (`scout`), `standard` (`research`, `implementer`; non-council `<= 3`-rule `research` auto-downgrades to `lite`), and `standard` default (`frontier`/`"inherit"` allowed, never `lite`) for `verifier`, `reviewer`, `judge`. Remote VMs pass `Model: "inherit"` and `Workspace: "inherit"` (local guard rewrites `"inherit"` per tier). Use `Workspace: "branch"`/`"share"` for isolated parallel `implementer` lanes.
+- **Capability Tiers & Runtime Models**: Internal tiers (`lite` -> `flash_lite`, `standard` -> `flash`, `frontier` -> `pro`, `inherit` -> `inherit`) are configured via `models.json` or `PHILHARMONIC_MODEL_*` env overrides. Local `agy` uses `lite` (`scout`), `standard` (`research`, `implementer`; non-council `<= 3`-rule `research` auto-downgrades to `lite`), and `standard` default (`frontier`/`"inherit"` allowed, never `lite`) for `verifier`, `reviewer`, `judge`. Under third-party frontier roots (e.g., Claude Opus), `high_reasoning_inherit: "auto"` rewrites explicit `"inherit"` on high-reasoning/council roles to `frontier` (`"pro"`) to avoid silent Opus fan-out (see [references/advanced_patterns.md](references/advanced_patterns.md)); on hookless Remote VMs pass explicit `Model: "flash"`/`"pro"` under Opus root (or `"inherit"` under Gemini root) and `Workspace: "inherit"`. Use `Workspace: "branch"`/`"share"` for isolated parallel `implementer` lanes.
 - **Role Routing**: On local `agy`, custom `EnableWriteTools=false` roles (`scout`, `verifier`, `reviewer`, `judge`) only have `read_file` (use when exact file paths are known), whereas built-in `research` runs in a native read-only sandbox with directory listing, search, and read-only shell commands (`<= 3` rules auto-downgrades to `lite` for discovery/log slicing; `> 3` rules stays `standard` for multi-file investigation and, with a `VERDICT:` contract, qualifies as fresh read-only verification for filesystem/inventory checks; scratch writes still require custom `council` or `implementer`). Use `implementer` for bounded edits + tests, `verifier` (`VERDICT: PASS | FAIL`) for file-content checks, and `reviewer` (mandatory `REVIEW_LENS:`) for code review.
-- **Advanced Patterns**: See [references/advanced_patterns.md](references/advanced_patterns.md) for `MODE: BEST_OF_N`, `run_workflow` ($N > 5$), `MODE: COUNCIL`, `swarm`, and `judge`.
+- **Advanced Patterns**: See [references/advanced_patterns.md](references/advanced_patterns.md) for `MODE: BEST_OF_N`, `run_workflow` ($N > 5$), `MODE: COUNCIL`, `MODE: SPECIALIST` (selective cross-family `swarm` review/escalation, e.g., Opus under a Neon root), `swarm`, and `judge`.
 
 ## 3. Structured Subagent Prompt Contract
 
@@ -58,7 +59,7 @@ Write all `invoke_subagent` and `send_message` prompts using these headers:
 - `ALLOWED_FILES: <comma-separated paths or NONE>` enforces `PreToolUse` write allowlist on `implementer` and scope on read-only workers.
 - `REVIEW_LENS: <lens>` is required on `reviewer` (concurrent reviewers must use distinct normalized lenses).
 - `STAGE: <current>/<total>`, `SPEC_FILE: <artifactDirectoryPath>/scratch/spec_<task>.md` (validated on `implementer` for `SIGNATURES`, `PITFALLS`/`INVARIANTS`, and `VERIFICATION` sections), and `REPLAN_IF: <condition>` are optional.
-- For `MODE: BEST_OF_N`, `COHORT:`, `EVAL_CMD:`, `MODE: COUNCIL`, `COUNCIL_ID:`, `COUNCIL_ROLE:`, and Blind Judging rules, see [references/advanced_patterns.md](references/advanced_patterns.md).
+- For `MODE: BEST_OF_N`, `COHORT:`, `EVAL_CMD:`, `MODE: COUNCIL`, `COUNCIL_ID:`, `COUNCIL_ROLE:`, `MODE: SPECIALIST`, and Blind Judging rules, see [references/advanced_patterns.md](references/advanced_patterns.md).
 - `RULES:` numbered steps stating the allowlist and verification command.
 - `REPORT FORMAT` (`<= 2400` chars total, inline `NOTES:` summary plus up to 10 `- ` bullets, no retrospective): `STATUS: COMPLETED | CHECKPOINT | NEEDS_REPLAN | BLOCKED | FAILED`. `NEEDS_REPLAN` requires `>= 3` trigger words. On `BLOCKED` or `FAILED`, `implementer` writes raw output to `<artifactDirectoryPath>/scratch/<task_id>.log` and puts `>= 3` error-cause words plus a `file://.../*.log` URI in `NOTES`. Read-only and scratch workers need only `>= 3` error-cause words.
 - **Verdicts & Shorthand**: `verifier`, `reviewer`, and `judge` always return all 4 headers with `VERDICT:` first in `NOTES:`. Read-only `scout` ($\le 3$ rules) may return compact 2-header `STATUS:` + `NOTES:`.
@@ -80,7 +81,7 @@ RULES:
 5. On failure, write raw output to `<artifactDirectoryPath>/scratch/<task_id>.log`.
 
 REPORT FORMAT:
-Return only these four headers with up to 10 `- ` bullet lines under NOTES within 2400 chars:
+Start directly with STATUS: (no preamble). Return only these four headers with up to 10 `- ` bullet lines under NOTES within 2400 chars:
 STATUS: COMPLETED | CHECKPOINT | NEEDS_REPLAN | BLOCKED | FAILED
 FILES_CHANGED: <comma-separated paths or NONE>
 VERIFICATION: <one sentence stating the command run and exit result>

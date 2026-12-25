@@ -34,6 +34,10 @@ ALLOWED_HIGH_REASONING_TIERS = {"standard", "frontier", "inherit"}
 ALLOWED_BEST_OF_N_TIERS = {"standard", "frontier"}
 ALLOWED_COUNCIL_PROPOSER_TIERS = {"standard", "frontier", "inherit"}
 
+HIGH_REASONING_INHERIT_POLICIES: Tuple[str, ...] = ("auto", "off", "standard", "frontier")
+HIGH_REASONING_INHERIT_ENV_VAR = "PHILHARMONIC_HIGH_REASONING_INHERIT"
+DEFAULT_HIGH_REASONING_INHERIT = "auto"
+
 DEFAULT_TIER_TO_MODEL: Dict[str, str] = {
     "lite": "flash_lite",
     "standard": "flash",
@@ -43,11 +47,14 @@ DEFAULT_TIER_TO_MODEL: Dict[str, str] = {
 DEFAULT_MODEL_ALIASES: Dict[str, str] = {
     "lite": "lite", "standard": "standard", "frontier": "frontier", "inherit": "inherit",
     "flash_lite": "lite", "flash-lite": "lite", "flash": "standard", "pro": "frontier",
-    "hydrogen": "standard", "hydrogen_lite": "lite", "hydrogen-lite": "lite",
+    "helium": "standard", "hydrogen": "standard", "hydrogen_lite": "lite", "hydrogen-lite": "lite",
     "carbon": "frontier", "neon": "frontier", "argon": "frontier",
+    "opus": "frontier", "claude_opus": "frontier", "claude-opus": "frontier",
+    "sonnet": "standard", "claude_sonnet": "standard", "claude-sonnet": "standard",
+    "haiku": "lite", "claude_haiku": "lite", "claude-haiku": "lite",
 }
 
-GOOGLE_MODEL_CODENAMES: Tuple[str, ...] = ("carbon", "neon", "argon", "hydrogen")
+GOOGLE_MODEL_CODENAMES: Tuple[str, ...] = ("carbon", "neon", "argon", "hydrogen", "helium")
 CLAUDE_MODEL_CODENAMES: Tuple[str, ...] = ("opus", "sonnet", "haiku", "fable")
 PROVIDER_BRAND_TOKENS: Tuple[str, ...] = (
     "gemini", "claude", "chatgpt", "grok", "openai", "anthropic", "deepseek", "llama", "qwen", "mistral",
@@ -64,6 +71,21 @@ _BUILTIN_BRAND_TOKENS = frozenset({
     "gpt", "o1", "o3", "o4", "geminipro", "claudesonnet", "claudeopus",
 })
 _BRAND_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{2,63}$")
+_THIRD_PARTY_FRONTIER_RE = re.compile(
+    r"(?<![a-z0-9])(?:(?:claude[\s_-]*)?opus|gpt[\s_-]*5|o[134](?:[\s_-](?:mini|preview|pro))?)(?![a-z0-9])",
+    re.I,
+)
+_FAMILY_LITE_RE = re.compile(r"(?<![a-z0-9])(?:flash[\s_-]?lite|hydrogen[\s_-]?lite|haiku)(?![a-z0-9])", re.I)
+_FAMILY_FRONTIER_RE = re.compile(
+    r"(?<![a-z0-9])(?:opus|neon|carbon|argon|gemini[\s_-]pro[\s_-]orchestrator)(?![a-z0-9])",
+    re.I,
+)
+_FAMILY_STANDARD_RE = re.compile(r"(?<![a-z0-9])(?:flash|helium|hydrogen|sonnet)(?![a-z0-9])", re.I)
+_FAMILY_PRO_RE = re.compile(r"(?<![a-z0-9])pro(?![a-z0-9])", re.I)
+_MODEL_FAMILY_KEY_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = tuple(
+    (k, re.compile(rf"(?<![a-z0-9]){k}(?![a-z0-9])", re.I))
+    for k in ("opus", "sonnet", "haiku", "neon", "carbon", "argon", "helium", "hydrogen", "flash", "claude", "gemini")
+) + (("openai", re.compile(r"(?<![a-z0-9])(?:gpt|o[134]|openai)(?![a-z0-9])", re.I)),)
 
 
 def _is_valid_wire_model(value: Any) -> bool:
@@ -120,11 +142,22 @@ def _apply_overrides(
                 target[k] = v
 
 
+def _parse_inherit_policy(raw_val: Any, source: str, issues: List[str], current: str) -> str:
+    if isinstance(raw_val, str) and (norm := raw_val.strip().lower()) in HIGH_REASONING_INHERIT_POLICIES:
+        return norm
+    issues.append(
+        f"Invalid high_reasoning_inherit value {raw_val!r} in {source} "
+        f"(expected {', '.join(HIGH_REASONING_INHERIT_POLICIES)})."
+    )
+    return current
+
+
 def _load_model_settings(
     config_path: Optional[Path] = None,
-) -> Tuple[Dict[str, str], Dict[str, str], Tuple[str, ...], List[str]]:
-    """Load merged tier map, alias map, dynamic brand tokens, and validation issues."""
+) -> Tuple[Dict[str, str], Dict[str, str], Tuple[str, ...], List[str], str]:
+    """Load merged tier map, alias map, dynamic brand tokens, validation issues, and inherit policy."""
     tiers, aliases, extra_brands, issues = dict(DEFAULT_TIER_TO_MODEL), dict(DEFAULT_MODEL_ALIASES), [], []
+    inherit_policy = DEFAULT_HIGH_REASONING_INHERIT
     cfg_path = config_path if config_path is not None else MODELS_CONFIG_PATH
     if cfg_path.exists():
         try:
@@ -139,6 +172,13 @@ def _load_model_settings(
                 for key, target in (("tiers", tiers), ("aliases", aliases), ("brand_tokens", extra_brands)):
                     if key in raw_cfg:
                         _apply_overrides(raw_cfg[key], key, target, f"{cfg_path.name}.{key}", issues)
+                if "high_reasoning_inherit" in raw_cfg:
+                    inherit_policy = _parse_inherit_policy(
+                        raw_cfg["high_reasoning_inherit"],
+                        f"{cfg_path.name}.high_reasoning_inherit",
+                        issues,
+                        inherit_policy,
+                    )
 
     for env_name, kind, target in (
         ("PHILHARMONIC_MODEL_TIERS", "tiers", tiers),
@@ -166,17 +206,22 @@ def _load_model_settings(
             else:
                 issues.append(f"Invalid wire model value in {env_var}.")
 
+    if raw_inh := os.environ.get(HIGH_REASONING_INHERIT_ENV_VAR, "").strip():
+        inherit_policy = _parse_inherit_policy(raw_inh, HIGH_REASONING_INHERIT_ENV_VAR, issues, inherit_policy)
+
     for wire_model in tiers.values():
         extra_brands.extend(_extract_brand_tokens_from_wire_model(wire_model))
-    return tiers, aliases, tuple(sorted(set(extra_brands))), issues
+    return tiers, aliases, tuple(sorted(set(extra_brands))), issues, inherit_policy
 
 
 def get_model_tier_map(config_path: Optional[Path] = None) -> Dict[str, str]:
     return _load_model_settings(config_path=config_path)[0]
 
 
-def get_model_alias_map(config_path: Optional[Path] = None) -> Dict[str, str]:
-    return _load_model_settings(config_path=config_path)[1]
+def get_model_runtime_config(config_path: Optional[Path] = None) -> Tuple[Dict[str, str], Dict[str, str], str]:
+    """Load (tier_map, alias_map, high_reasoning_inherit_policy) in a single config read."""
+    tiers, aliases, _, _, inherit_policy = _load_model_settings(config_path=config_path)
+    return tiers, aliases, inherit_policy
 
 
 def get_model_for_tier(tier: str, tier_map: Optional[Dict[str, str]] = None) -> str:
@@ -188,6 +233,39 @@ def validate_model_config(config_path: Optional[Path] = None) -> List[str]:
     return _load_model_settings(config_path=config_path)[3]
 
 
+def is_third_party_frontier_model(model_name: Optional[str]) -> bool:
+    """Return True if a wire ID or display name represents a third-party frontier model (e.g., Claude Opus)."""
+    norm = str(model_name or "").strip()
+    return bool(norm and _THIRD_PARTY_FRONTIER_RE.search(norm))
+
+
+def resolve_model_family_tier(raw_model: Optional[str]) -> Optional[str]:
+    """Infer a capability tier from concrete versioned model IDs/display names without affecting exact alias lookup."""
+    norm = str(raw_model or "").strip().lower()
+    if not norm:
+        return None
+    if _FAMILY_LITE_RE.search(norm):
+        return "lite"
+    if _FAMILY_FRONTIER_RE.search(norm):
+        return "frontier"
+    if _FAMILY_STANDARD_RE.search(norm):
+        return "standard"
+    if _FAMILY_PRO_RE.search(norm):
+        return "frontier"
+    return None
+
+
+def normalize_model_family(model_name: Optional[str]) -> str:
+    """Return a coarse canonical model family key for same-family specialist deduplication."""
+    norm = str(model_name or "").strip().lower()
+    if not norm:
+        return ""
+    for family, pattern in _MODEL_FAMILY_KEY_PATTERNS:
+        if pattern.search(norm):
+            return family
+    return norm
+
+
 def resolve_model_tiers(
     raw_model: Optional[str], tier_map: Optional[Dict[str, str]] = None, alias_map: Optional[Dict[str, str]] = None
 ) -> Set[str]:
@@ -195,13 +273,17 @@ def resolve_model_tiers(
     norm = str(raw_model or "").strip().lower()
     if not norm:
         return set()
-    active_tiers = tier_map if tier_map is not None else get_model_tier_map()
+    if tier_map is None or alias_map is None:
+        loaded_tiers, loaded_aliases, _ = get_model_runtime_config()
+        active_tiers = loaded_tiers if tier_map is None else tier_map
+        active_aliases = loaded_aliases if alias_map is None else alias_map
+    else:
+        active_tiers, active_aliases = tier_map, alias_map
     if configured := {t for t, w in active_tiers.items() if t in MODEL_TIERS_SET and w.strip().lower() == norm}:
         return configured
     variants = (norm, norm.replace("-", "_"), norm.replace("_", "-"))
     if configured_sep := {t for t, w in active_tiers.items() if t in MODEL_TIERS_SET and w.strip().lower() in variants}:
         return configured_sep
-    active_aliases = alias_map if alias_map is not None else get_model_alias_map()
     for cand in variants:
         if (mapped := active_aliases.get(cand)) in MODEL_TIERS_SET:
             return {mapped}
@@ -232,9 +314,10 @@ def infer_subagent_tier(
 
 @lru_cache(maxsize=32)
 def _compile_council_name_leak_re(extra_tokens: Tuple[str, ...] = ()) -> re.Pattern[str]:
+    google_terms = [rf"{re.escape(c)}(?:[_-]lite)?" for c in GOOGLE_MODEL_CODENAMES]
     terms = [
-        *PROVIDER_BRAND_TOKENS, *CLAUDE_MODEL_CODENAMES, "carbon", "neon", "argon",
-        r"hydrogen(?:[_-]lite)?", r"flash(?:[_-]lite)?", "gpt", r"o[134]",
+        *PROVIDER_BRAND_TOKENS, *CLAUDE_MODEL_CODENAMES, *google_terms,
+        r"flash(?:[_-]lite)?", "gpt", r"o[134]",
         *(re.escape(tok) for tok in sorted(extra_tokens, key=len, reverse=True)),
     ]
     return re.compile(rf"(?:^|[^a-z])(?:{'|'.join(terms)})(?:$|[^a-z])", re.I)
@@ -245,7 +328,8 @@ def _compile_blind_judge_leak_patterns(extra_tokens: Tuple[str, ...] = ()) -> Tu
     extra_esc = [re.escape(tok) for tok in sorted(extra_tokens, key=len, reverse=True)]
     claude_alt = "|".join(CLAUDE_MODEL_CODENAMES)
     provider_alt = "|".join(t for t in PROVIDER_BRAND_TOKENS if t not in {"gemini", "claude", "grok"})
-    google_alt = "|".join([r"hydrogen(?:[_ -]lite)?", "carbon", "neon", "argon", *extra_esc])
+    google_alt = "|".join([*(rf"{re.escape(c)}(?:[_ -]lite)?" for c in GOOGLE_MODEL_CODENAMES), *extra_esc])
+    google_solo = [rf"{re.escape(c)}(?:[_-]lite)?" for c in GOOGLE_MODEL_CODENAMES]
     unambiguous = (
         rf"(?:gemini(?:\s+[0-9]+(?:\.[0-9]+)?)?(?:[\s_-]+(?:pro|flash(?:[_ -]lite)?|{google_alt}))?"
         rf"|claude(?:\s+[0-9]+(?:\.[0-9]+)?)?(?:[\s_-]+(?:{claude_alt})(?:\s+[0-9]+(?:\.[0-9]+)?)?)?"
@@ -257,7 +341,7 @@ def _compile_blind_judge_leak_patterns(extra_tokens: Tuple[str, ...] = ()) -> Tu
     full_brand = rf"(?:{unambiguous}|{codename})"
     meta_brand = rf"(?:{full_brand}|flash(?:[_ -]lite)?(?:\s+[0-9]+(?:\.[0-9]+)?)?)"
     pair_alt = "|".join([*PROVIDER_BRAND_TOKENS, *CLAUDE_MODEL_CODENAMES, *GOOGLE_MODEL_CODENAMES, "flash", r"gpt(?:-[0-9a-z.]*)?", *extra_esc])
-    solo_alt = "|".join([*PROVIDER_BRAND_TOKENS, *CLAUDE_MODEL_CODENAMES, "carbon", "neon", "argon", r"hydrogen(?:[_-]lite)?", r"flash(?:[_-]lite)?", r"gpt(?:-[0-9a-z.]*|[0-9]+[a-z0-9._-]*)?", r"o[134]", *extra_esc])
+    solo_alt = "|".join([*PROVIDER_BRAND_TOKENS, *CLAUDE_MODEL_CODENAMES, *google_solo, r"flash(?:[_-]lite)?", r"gpt(?:-[0-9a-z.]*|[0-9]+[a-z0-9._-]*)?", r"o[134]", *extra_esc])
     subj = r"(?:proposal|draft|option|candidate|design|submission|response|answer)"
     fsubj = r"(?:proposal|draft|option|candidate|design|solution|submission|response|answer|report|output|plan)"
     return (

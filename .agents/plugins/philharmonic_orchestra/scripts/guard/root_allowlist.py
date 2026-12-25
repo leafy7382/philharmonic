@@ -56,11 +56,6 @@ _READONLY_VERB_BLOCKED_FLAGS: Dict[str, Tuple[frozenset[str], str]] = {
 }
 
 
-def _has_unsafe_ansi_c_literal(text: str) -> bool:
-    """Return True if text contains any unquoted ANSI-C $'...' literal."""
-    return bool(text) and parse_shell_command(text).has_ansi_c
-
-
 def _is_safe_git_path(tok: str, eff_dir: str, payload: Dict[str, Any], *, allow_scratch_or_tmp: bool = False) -> bool:
     """Return True if tok is a safe non-expanded, non-state path for git add/commit."""
     if not tok or tok == "-" or tok.startswith(":") or _has_shell_path_expansion(tok):

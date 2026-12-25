@@ -246,10 +246,6 @@ def _split_shell_tokens_raw_with_meta(text: str, *, _preprocessed: bool = False)
     return tokens
 
 
-def _split_shell_tokens(text: str) -> List[str]:
-    return [tok for tok, _, _ in _split_shell_tokens_raw_with_meta(text)]
-
-
 def _extract_redir_targets_from_raw(raw: List[Tuple[str, bool, bool]]) -> Tuple[str, ...]:
     targets: List[str] = []
     for idx, (op, is_redir, _) in enumerate(raw):
@@ -878,10 +874,6 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
 
 def _has_unquoted_cmd_subst(cmd: str) -> bool:
     return bool(cmd) and parse_shell_command(cmd).has_cmd_subst
-
-
-def _strip_shell_quoted_literals(cmd: str) -> str:
-    return parse_shell_command(cmd).unquoted if cmd else ""
 
 
 def _advance_effective_cwd(sc: str, current_cwd: str, *, parsed_sub: Optional[ParsedSubcmd] = None) -> Tuple[str, bool, bool]:

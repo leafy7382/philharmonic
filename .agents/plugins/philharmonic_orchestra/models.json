@@ -5,18 +5,7 @@
     "frontier": "pro",
     "inherit": "inherit"
   },
-  "aliases": {
-    "flash_lite": "lite",
-    "flash-lite": "lite",
-    "flash": "standard",
-    "pro": "frontier",
-    "hydrogen": "standard",
-    "hydrogen_lite": "lite",
-    "hydrogen-lite": "lite",
-    "carbon": "frontier",
-    "neon": "frontier",
-    "argon": "frontier",
-    "inherit": "inherit"
-  },
+  "aliases": {},
+  "high_reasoning_inherit": "auto",
   "brand_tokens": []
 }

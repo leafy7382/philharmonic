@@ -14,14 +14,15 @@ from guard.constants import (
     MUTATION_VERBS_RE, NUMBERED_RULE_RE, PENDING_SPAWN_TTL_SECONDS, PROJECT_ROOT,
     READ_TOOLS, REPLAN_IF_HEADER_RE, RESEARCH_VERIFICATION_CANDIDATE_TYPES, REVIEW_LENS_HEADER_RE,
     SCRATCH_ONLY_SUBAGENT_TYPES, SEARCH_TOOLS, SPEC_FILE_HEADER_RE, STAGE_HEADER_RE,
-    STRICT_READONLY_SUBAGENT_TYPES, VERDICT_CONTRACT_RE, _count_prompt_rules, _extract_call_id,
-    _is_simple_readonly_prompt,
+    STRICT_READONLY_SUBAGENT_TYPES, SWARM_WORKER_TTL_SECONDS, VERDICT_CONTRACT_RE, _count_prompt_rules,
+    _extract_call_id, _is_simple_readonly_prompt,
 )
 from guard.model_tiers import (
     ALLOWED_BEST_OF_N_TIERS, ALLOWED_COUNCIL_PROPOSER_TIERS, ALLOWED_HIGH_REASONING_TIERS,
     ALLOWED_STANDARD_SUBAGENT_TIERS, DEFAULT_TIER_BY_TYPE, get_blind_judge_leak_patterns,
-    get_council_name_leak_re, get_model_alias_map, get_model_for_tier, get_model_tier_map,
-    infer_subagent_tier, resolve_model_tiers, select_target_tier,
+    get_council_name_leak_re, get_model_for_tier, get_model_runtime_config, get_model_tier_map,
+    infer_subagent_tier, is_third_party_frontier_model, normalize_model_family,
+    resolve_model_family_tier, resolve_model_tiers, select_target_tier,
 )
 from guard.identity import (
     _brain_dir_from_artifact, _get_subagent_type, _is_root_orchestrator, _is_scout_subagent,
@@ -86,7 +87,12 @@ def _parse_mode_header(prompt_text: str) -> Optional[str]:
         prompt_text,
         MODE_HEADER_RE,
         norm_sep="_",
-        aliases={"bestofn": "best_of_n", "council_of_models": "council", "councilofmodels": "council"},
+        aliases={
+            "bestofn": "best_of_n",
+            "council_of_models": "council",
+            "councilofmodels": "council",
+            "escalation": "specialist",
+        },
     )
 
 
@@ -291,6 +297,15 @@ def _is_sibling_subagent_finished(payload: Dict[str, Any], cid: str) -> bool:
         return False
 
 
+def _is_expired(spawned_at: Any, ttl: float, now: float) -> bool:
+    if spawned_at is None:
+        return False
+    try:
+        return (now - float(spawned_at)) > ttl
+    except (ValueError, TypeError):
+        return False
+
+
 def _iter_active_subagents(
     state: Dict[str, Any], batch_entries: Optional[List[Dict[str, Any]]] = None,
     exclude_cid: Optional[str] = None, exclude_call_sigs: Optional[Set[str]] = None,
@@ -302,12 +317,8 @@ def _iter_active_subagents(
     for pending in (state.get("pending_spawns") or []):
         if not isinstance(pending, dict) or (exclude_call_sigs and pending.get("call_sig") in exclude_call_sigs) or pending.get("status", "active") != "active":
             continue
-        if (spawned_at := pending.get("spawned_at")) is not None:
-            try:
-                if (now - float(spawned_at)) > PENDING_SPAWN_TTL_SECONDS:
-                    continue
-            except (ValueError, TypeError):
-                pass
+        if _is_expired(pending.get("spawned_at"), PENDING_SPAWN_TTL_SECONDS, now):
+            continue
         active.append(pending)
     norm_exclude, raw_subs, reconciled = (exclude_cid or "").strip().lower(), state.get("subagents"), False
     if isinstance(raw_subs, dict):
@@ -388,19 +399,74 @@ def _validate_spec_file_header(prompt_text: str, type_name: str, workspace_paths
     return str(resolved_path), None
 
 
+def _iter_active_swarm_workers(
+    state: Optional[Dict[str, Any]],
+    inv_key: str,
+    *,
+    exclude_names: Optional[Set[str]] = None,
+    exclude_call_id: str = "",
+) -> List[Dict[str, Any]]:
+    """Return active swarm worker records within the current invocation and TTL, excluding self/same-call entries."""
+    workers = state.get("swarm_workers") if isinstance(state, dict) else None
+    if not isinstance(workers, dict):
+        return []
+    now = time.time()
+    out: List[Dict[str, Any]] = []
+    for wname, meta in workers.items():
+        if not isinstance(meta, dict) or meta.get("status") != "active":
+            continue
+        if exclude_names and wname in exclude_names:
+            continue
+        if exclude_call_id and meta.get("call_id") == exclude_call_id:
+            continue
+        if str(meta.get("inv_key") or "") != str(inv_key):
+            continue
+        if _is_expired(meta.get("spawned_at"), SWARM_WORKER_TTL_SECONDS, now):
+            continue
+        out.append(meta)
+    return out
+
+
+def _swarm_implementer_conflict_adapters(
+    state: Optional[Dict[str, Any]],
+    inv_key: str,
+    *,
+    exclude_names: Optional[Set[str]] = None,
+    exclude_call_id: str = "",
+) -> List[Dict[str, Any]]:
+    """Build transient implementer-shaped conflict adapters for active inherit swarm workers declaring ALLOWED_FILES."""
+    return [
+        {
+            "type_name": "implementer",
+            "allowed_files": meta["allowed_files"],
+            "workspace": "inherit",
+            "_swarm_name": str(meta.get("name") or ""),
+        }
+        for meta in _iter_active_swarm_workers(
+            state, inv_key, exclude_names=exclude_names, exclude_call_id=exclude_call_id
+        )
+        if meta.get("allowed_files") and str(meta.get("workspace") or "inherit").strip().lower() == "inherit"
+    ]
+
+
 def _resolve_subagent_target_model(
     norm_type: str, raw_model: str, role_label: str, prompt_text: str,
     mode: Optional[str], parsed_mode: Optional[str],
+    *, root_model_name: str = "",
 ) -> Tuple[Optional[Dict[str, Any]], str, str]:
     """Resolve and validate capability tier and wire model for a subagent entry."""
-    tier_map, alias_map = get_model_tier_map(), get_model_alias_map()
+    tier_map, alias_map, inherit_policy = get_model_runtime_config()
     default_tier = DEFAULT_TIER_BY_TYPE.get(norm_type, "standard")
     matched_tiers = resolve_model_tiers(raw_model, tier_map=tier_map, alias_map=alias_map)
+    if not matched_tiers and (family_tier := resolve_model_family_tier(raw_model)) is not None:
+        matched_tiers = {family_tier}
+    is_council = (parsed_mode == "council" and norm_type in SCRATCH_ONLY_SUBAGENT_TYPES) or norm_type == "council"
+    is_high_reasoning = norm_type in HIGH_REASONING_READONLY_TYPES or is_council
     if norm_type in HIGH_REASONING_READONLY_TYPES:
         target_tier = select_target_tier(matched_tiers, ALLOWED_HIGH_REASONING_TIERS, default_tier)
     elif mode == "best_of_n":
         target_tier = select_target_tier(matched_tiers, ALLOWED_BEST_OF_N_TIERS, default_tier)
-    elif (parsed_mode == "council" and norm_type in SCRATCH_ONLY_SUBAGENT_TYPES) or norm_type == "council":
+    elif is_council:
         target_tier = select_target_tier(matched_tiers, ALLOWED_COUNCIL_PROPOSER_TIERS, default_tier)
     else:
         if "frontier" in matched_tiers and not (matched_tiers & ALLOWED_STANDARD_SUBAGENT_TIERS):
@@ -412,7 +478,34 @@ def _resolve_subagent_target_model(
         target_tier = select_target_tier(matched_tiers, ALLOWED_STANDARD_SUBAGENT_TIERS, default_tier)
         if target_tier == "standard" and _is_simple_readonly_task(norm_type, prompt_text):
             target_tier = "lite"
+    if is_high_reasoning and target_tier == "inherit":
+        if inherit_policy in {"standard", "frontier"}:
+            target_tier = inherit_policy
+        elif inherit_policy == "auto" and is_third_party_frontier_model(root_model_name):
+            target_tier = "frontier"
     return None, target_tier, get_model_for_tier(target_tier, tier_map)
+
+
+def _find_implementer_overlap(
+    allowed_files: List[str], workspace_mode: str, active_workers: List[Dict[str, Any]],
+) -> Optional[Tuple[Tuple[str, str], str]]:
+    """Return ((ours, theirs), swarm_hint) for the first overlapping shared-workspace implementer, or None."""
+    norm_ws = workspace_mode.strip().lower()
+    for other in active_workers:
+        if str(other.get("type_name") or other.get("type") or "").strip().lower() != "implementer":
+            continue
+        other_allowed = other.get("allowed_files")
+        other_ws = str(other.get("workspace") or "inherit").strip().lower()
+        if not other_allowed or (norm_ws != "inherit" and other_ws != "inherit"):
+            continue
+        if (overlap := _find_allowed_files_overlap(allowed_files, other_allowed)) is not None:
+            swarm_hint = (
+                f" Call swarm(action='kill', name='{other['_swarm_name']}') to release it."
+                if other.get("_swarm_name")
+                else ""
+            )
+            return overlap, swarm_hint
+    return None
 
 
 def _check_concurrent_worker_conflicts(
@@ -429,20 +522,12 @@ def _check_concurrent_worker_conflicts(
                         "Each concurrent reviewer must hold a distinct REVIEW_LENS."
                     )
     if norm_type == "implementer" and allowed_files:
-        for other in active_workers:
-            if str(other.get("type_name") or other.get("type") or "").strip().lower() != "implementer":
-                continue
-            other_allowed = other.get("allowed_files")
-            if not other_allowed:
-                continue
-            other_ws = str(other.get("workspace") or "inherit").strip().lower()
-            if workspace_mode.lower() != "inherit" and other_ws != "inherit":
-                continue
-            if (overlap := _find_allowed_files_overlap(allowed_files, other_allowed)) is not None:
-                return _deny(
-                    f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES between concurrent implementers sharing 'inherit' "
-                    f"workspace ('{overlap[0]}' vs '{overlap[1]}'). Assign disjoint ALLOWED_FILES or isolate lanes in 'branch'/'share' workspaces."
-                )
+        if (conflict := _find_implementer_overlap(allowed_files, workspace_mode, active_workers)) is not None:
+            overlap, swarm_hint = conflict
+            return _deny(
+                f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES between concurrent implementers sharing 'inherit' "
+                f"workspace ('{overlap[0]}' vs '{overlap[1]}'). Assign disjoint ALLOWED_FILES or isolate lanes in 'branch'/'share' workspaces.{swarm_hint}"
+            )
     return None
 
 
@@ -474,6 +559,11 @@ def _validate_and_prepare_subagent_entry(
         return _entry_deny(err)
 
     mode = "best_of_n" if (cohort_id and parsed_mode is None) else parsed_mode
+    if mode == "specialist":
+        return _entry_deny(
+            "[ORCHESTRATOR GUARD] MODE: SPECIALIST is only supported on swarm(action='add', model=...) for cross-family specialists. "
+            "Use standard 'reviewer', 'verifier', or 'implementer' roles with invoke_subagent."
+        )
     if mode == "best_of_n":
         if norm_type != "implementer":
             return _entry_deny(f"[ORCHESTRATOR GUARD] MODE: BEST_OF_N is only allowed for 'implementer' subagents (got '{type_name}').")
@@ -521,7 +611,10 @@ def _validate_and_prepare_subagent_entry(
             f"Workspace='share' for candidate '{role_label}' (got '{workspace_mode}')."
         )
 
-    model_denial, target_tier, target_model = _resolve_subagent_target_model(norm_type, raw_model, role_label, prompt_text, mode, parsed_mode)
+    root_model_name = str((payload or {}).get("modelName") or (state or {}).get("root_model_name") or "").strip()
+    model_denial, target_tier, target_model = _resolve_subagent_target_model(
+        norm_type, raw_model, role_label, prompt_text, mode, parsed_mode, root_model_name=root_model_name
+    )
     if model_denial is not None:
         return model_denial, None, None
 
@@ -537,6 +630,8 @@ def _validate_and_prepare_subagent_entry(
         if state is not None or batch_entries
         else []
     )
+    if norm_type == "implementer" and state is not None:
+        active_workers.extend(_swarm_implementer_conflict_adapters(state, inv_key))
     if conflict_denial := _check_concurrent_worker_conflicts(norm_type, role_label, normalized_lens, allowed_files, workspace_mode, active_workers):
         return conflict_denial, None, None
 
@@ -984,18 +1079,14 @@ def _handle_send_message(
         effective_allowed = parsed_allowed if parsed_allowed is not None else recipient_meta.get("allowed_files")
         target_ws = str(recipient_meta.get("workspace") or "inherit").strip().lower()
         if effective_allowed:
-            for other in _iter_active_subagents(state, exclude_cid=recipient, payload=payload):
-                if str(other.get("type_name") or other.get("type") or "").strip().lower() != "implementer":
-                    continue
-                other_allowed = other.get("allowed_files")
-                other_ws = str(other.get("workspace") or "inherit").strip().lower()
-                if not other_allowed or (target_ws != "inherit" and other_ws != "inherit"):
-                    continue
-                if (overlap := _find_allowed_files_overlap(effective_allowed, other_allowed)) is not None:
-                    return _deny(
-                        f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES when reactivating implementer '{recipient}' "
-                        f"in 'inherit' workspace ('{overlap[0]}' vs '{overlap[1]}'). Wait for conflicting implementer to complete or assign disjoint ALLOWED_FILES."
-                    )
+            inv_key = _current_invocation_key(payload, state)
+            active_for_msg = _iter_active_subagents(state, exclude_cid=recipient, payload=payload) + _swarm_implementer_conflict_adapters(state, inv_key)
+            if (conflict := _find_implementer_overlap(effective_allowed, target_ws, active_for_msg)) is not None:
+                overlap, swarm_hint = conflict
+                return _deny(
+                    f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES when reactivating implementer '{recipient}' "
+                    f"in 'inherit' workspace ('{overlap[0]}' vs '{overlap[1]}'). Wait for conflicting implementer to complete or assign disjoint ALLOWED_FILES.{swarm_hint}"
+                )
 
     _persist_send_message_updates(
         payload, state, subagent_info, recipient_meta, recipient_type, raw_recipient or "", recipient, message,
@@ -1071,8 +1162,36 @@ def _sharded_active_workers(workers: Any, wname: str) -> List[str]:
     ]
 
 
+def _check_swarm_same_family_lens_conflict(
+    state: Dict[str, Any],
+    inv_key: str,
+    normalized_lens: Optional[str],
+    model: str,
+    *,
+    exclude_names: Set[str],
+    exclude_call_id: str = "",
+) -> Optional[Dict[str, Any]]:
+    """Block duplicate REVIEW_LENS among active same-invocation swarm workers on the same model family."""
+    if not normalized_lens:
+        return None
+    target_family = normalize_model_family(model)
+    for other in _iter_active_swarm_workers(state, inv_key, exclude_names=exclude_names, exclude_call_id=exclude_call_id):
+        other_lens = _normalize_review_lens(str(other.get("review_lens") or ""))
+        if other_lens != normalized_lens:
+            continue
+        other_family = normalize_model_family(str(other.get("model") or ""))
+        if target_family == other_family:
+            other_name = str(other.get("name") or "worker")
+            return _deny(
+                f"[ORCHESTRATOR GUARD] Duplicate swarm REVIEW_LENS '{normalized_lens}' on the same model family "
+                f"('{target_family or 'default'}', conflicting with '{other_name}'). "
+                f"Use a distinct REVIEW_LENS, another model family, or call swarm(action='kill', name='{other_name}') to release it."
+            )
+    return None
+
+
 def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
-    """Validate and track swarm tool calls (council anonymity, blind judging, worktrees, EVAL_CMD)."""
+    """Validate and track swarm tool calls (council anonymity, blind judging, specialist scope, worktrees, EVAL_CMD)."""
     action = str(args.get("action") or "").strip().lower()
     if action in {"status", "models", "title"}:
         return {"decision": "allow"}
@@ -1101,9 +1220,18 @@ def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str
                     f"[ORCHESTRATOR GUARD] Swarm group '{wname}' was spawned as sharded workers ({', '.join(sharded)}). "
                     "Call swarm(action='model') with each individual worker name."
                 )
-        if isinstance(workers, dict) and wname in workers and isinstance(workers[wname], dict) and new_model:
-            workers[wname]["model"] = new_model
-            _save_state(payload, state)
+        if isinstance(workers, dict) and wname in workers and isinstance(workers[wname], dict):
+            target_worker = workers[wname]
+            if target_worker.get("mode") == "specialist" and not new_model:
+                return _deny(f"[ORCHESTRATOR GUARD] MODE: SPECIALIST worker '{wname}' requires an explicit concrete 'model'.")
+            if new_model:
+                inv_key = _current_invocation_key(payload, state)
+                if lens_denial := _check_swarm_same_family_lens_conflict(
+                    state, inv_key, target_worker.get("review_lens"), new_model, exclude_names={wname}
+                ):
+                    return lens_denial
+                target_worker["model"] = new_model
+                _save_state(payload, state)
         return {"decision": "allow"}
 
     if action == "add":
@@ -1111,6 +1239,7 @@ def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str
         name = str(args.get("name") or "").strip()
         model = str(args.get("model") or "").strip()
         workspace = str(args.get("workspace") or "inherit").strip()
+        inv_key = _current_invocation_key(payload, state)
 
         eval_cmd = _parse_eval_cmd_header(brief)
         if eval_cmd is not None:
@@ -1128,7 +1257,7 @@ def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str
         if (council_id or council_role) and mode is None:
             mode = "council"
         if mode == "council" and not council_id:
-            council_id = f"council-{_current_invocation_key(payload, state)}"
+            council_id = f"council-{inv_key}"
 
         name_lower = name.lower()
         if mode == "council" or council_id or council_role or any(k in name_lower for k in ("judge", "proposer", "arbiter")):
@@ -1146,14 +1275,41 @@ def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str
         if is_council_arbiter and (leak := _detect_blind_judge_leak(brief, payload=payload)):
             return _deny(f"[ORCHESTRATOR GUARD] Blind judging violation: judge prompt leaks model identity ('{leak}'). Anonymize proposals before invoking judge.")
 
-        if eval_cmd:
-            state["active_eval_cmd"] = eval_cmd
-
         worker_names = _expand_swarm_worker_names(args)
         is_sharded = len(worker_names) > 1
         call_id = _extract_call_id(payload)
-        now_ts = time.time()
         is_isolated = workspace.lower() in ISOLATED_WORKSPACES
+        allowed_files = _parse_allowed_files_header(brief)
+        normalized_lens = _normalize_review_lens(_parse_review_lens_header(brief) or "") or None
+
+        if mode == "specialist":
+            if not model:
+                return _deny("[ORCHESTRATOR GUARD] MODE: SPECIALIST requires an explicit concrete 'model' (e.g., 'claude-opus-5-5-high').")
+            if is_sharded:
+                return _deny("[ORCHESTRATOR GUARD] MODE: SPECIALIST is for single targeted consultations (do not shard with n > 1 or multiple tasks).")
+            if allowed_files and not is_isolated:
+                return _deny(
+                    f"[ORCHESTRATOR GUARD] MODE: SPECIALIST declaring mutable ALLOWED_FILES requires isolated workspace='branch' or "
+                    f"workspace='share' (got '{workspace}'). Omit ALLOWED_FILES or set ALLOWED_FILES: NONE for read-only 'inherit' reviews."
+                )
+
+        exclude_names = set(worker_names)
+        if lens_denial := _check_swarm_same_family_lens_conflict(
+            state, inv_key, normalized_lens, model, exclude_names=exclude_names, exclude_call_id=call_id
+        ):
+            return lens_denial
+
+        if allowed_files and not is_isolated:
+            active_writers = _iter_active_subagents(state, payload=payload) + _swarm_implementer_conflict_adapters(
+                state, inv_key, exclude_names=exclude_names, exclude_call_id=call_id
+            )
+            if conflict_denial := _check_concurrent_worker_conflicts("implementer", name or "swarm", None, allowed_files, workspace, active_writers):
+                return conflict_denial
+
+        if eval_cmd:
+            state["active_eval_cmd"] = eval_cmd
+
+        now_ts = time.time()
         swarm_workers = state.setdefault("swarm_workers", {})
         for wname in worker_names:
             existing = swarm_workers.get(wname)
@@ -1173,8 +1329,13 @@ def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str
                 "council_id": council_id,
                 "council_role": council_role,
                 "call_id": call_id,
+                "inv_key": inv_key,
                 "spawned_at": now_ts,
             }
+            if normalized_lens is not None:
+                worker_record["review_lens"] = normalized_lens
+            if allowed_files is not None:
+                worker_record["allowed_files"] = allowed_files
             if prev_snap is not None:
                 worker_record["_prev_worker"] = prev_snap
             swarm_workers[wname] = worker_record
