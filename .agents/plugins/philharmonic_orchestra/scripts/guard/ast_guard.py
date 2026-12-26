@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import posixpath
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from guard.types import HookPayload
 
 from guard.constants import PROJECT_ROOT, TRIVIAL_TEST_FLAG_RE
 from guard.identity import _resolved_workspace_paths
@@ -67,7 +69,7 @@ _UNITTEST_FLAG_SPEC = FlagSpec(
 )
 
 
-def _is_staging_test_path(val: str, cur_dir: str, safe_pl: Dict[str, Any]) -> bool:
+def _is_staging_test_path(val: str, cur_dir: str, safe_pl: HookPayload) -> bool:
     if not val: return False
     res = _resolve_cmd_target(val, cur_dir)
     if _is_staging_or_tmp_path(res, safe_pl): return True
@@ -77,7 +79,7 @@ def _is_staging_test_path(val: str, cur_dir: str, safe_pl: Dict[str, Any]) -> bo
     return (val.replace("\\", "/").startswith("/") and any(any(c in p for c in "*?[") for p in parts[1:3])) or any(c in (parts[1] if len(parts) > 1 else "") for c in "*?[")
 
 
-def _check_unittest_args(u_args: List[str], cur_dir: str, safe_pl: Dict[str, Any]) -> bool:
+def _check_unittest_args(u_args: List[str], cur_dir: str, safe_pl: HookPayload) -> bool:
     uw = walk_cli_flags(u_args, _UNITTEST_FLAG_SPEC)
     cands: List[str] = [v for _, v in uw.opt_pairs] + [p for p in uw.positionals if p != "discover"]
     for tok in u_args:
@@ -87,9 +89,9 @@ def _check_unittest_args(u_args: List[str], cur_dir: str, safe_pl: Dict[str, Any
     return not any(_is_staging_test_path(c, cur_dir, safe_pl) for c in cands)
 
 
-def _extract_pytest_target_check(pytest_args: List[str], cur_dir: str = "", payload: Optional[Dict[str, Any]] = None) -> Tuple[List[str], bool]:
+def _extract_pytest_target_check(pytest_args: List[str], cur_dir: str = "", payload: Optional[HookPayload] = None) -> Tuple[List[str], bool]:
     """Check pytest args for mutating/config/staging flags and extract any output paths."""
-    safe_pl = payload if isinstance(payload, dict) else {}
+    safe_pl: HookPayload = payload if isinstance(payload, dict) else {}
     w = walk_cli_flags(pytest_args, _PYTEST_FLAG_SPEC)
     targets = [out_v for opt, val in w.opt_pairs if opt in _PYTEST_PATH_OUTPUT_FLAGS and (out_v := (val.split(":", 1)[1] if opt == "--cov-report" and ":" in val else val))]
     bad_p = any(opt == "-p" and not _PYTEST_NO_PLUGIN_RE.fullmatch(val) for opt, val in w.opt_pairs)
@@ -97,9 +99,9 @@ def _extract_pytest_target_check(pytest_args: List[str], cur_dir: str = "", payl
     return targets, mut
 
 
-def _check_test_runner_args(verb: str, arg_tokens: List[str], cur_dir: str = "", payload: Optional[Dict[str, Any]] = None) -> bool:
+def _check_test_runner_args(verb: str, arg_tokens: List[str], cur_dir: str = "", payload: Optional[HookPayload] = None) -> bool:
     """Validate test runner flags against mutation/arbitrary-exec/staging flags."""
-    safe_pl = payload if isinstance(payload, dict) else {}
+    safe_pl: HookPayload = payload if isinstance(payload, dict) else {}
     if verb in {"pytest", "py.test"}:
         return not _extract_pytest_target_check(arg_tokens, cur_dir, safe_pl)[1]
     if verb == "unittest":
@@ -128,7 +130,7 @@ def _check_test_runner_args(verb: str, arg_tokens: List[str], cur_dir: str = "",
 
 
 def _is_safe_py_compile_invocation(
-    args: List[str], cwd: str = "", payload: Optional[Dict[str, Any]] = None,
+    args: List[str], cwd: str = "", payload: Optional[HookPayload] = None,
 ) -> bool:
     """Validate python -m py_compile args against flags, expansions, state, and workspace bounds."""
     ok_py, mode, target, rest = _parse_python_cli(args)
@@ -150,7 +152,7 @@ def _is_safe_py_compile_invocation(
             files.append(tok)
     if not files:
         return False
-    safe_pl = payload if isinstance(payload, dict) else {}
+    safe_pl: HookPayload = payload if isinstance(payload, dict) else {}
     eff_cwd = cwd or str(PROJECT_ROOT)
     ws_roots = list(dict.fromkeys([PROJECT_ROOT.resolve(), *_resolved_workspace_paths(safe_pl.get("workspacePaths"))]))
     try:
@@ -189,7 +191,7 @@ def _is_safe_py_compile_invocation(
 
 
 def _is_test_command(
-    cmd: str, *, cur_dir: str = "", payload: Optional[Dict[str, Any]] = None,
+    cmd: str, *, cur_dir: str = "", payload: Optional[HookPayload] = None,
     parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None,
 ) -> bool:
     """Return True if any sub-command invokes a recognized test runner without masking chaining or unsafe flags."""

@@ -3595,6 +3595,7 @@ class TestOrchestratorGuard(unittest.TestCase):
             "shell_tokens.py": (1250, 17000),
             "state_store.py": (340, 4000),
             "subagent_policy.py": (1250, 16000),
+            "types.py": (200, 1400),
             "verification.py": (1100, 15000),
         }
         self.assertEqual(set(ast_budgets.keys()), set(ast_counts.keys()))
@@ -5046,7 +5047,6 @@ class TestOrchestratorGuard(unittest.TestCase):
                     p.unlink()
 
     def test_hardening_doc_drift_constants_parity(self) -> None:
-        import re
         import guard.constants as c
 
         root = orchestrator_guard.PROJECT_ROOT
@@ -5578,7 +5578,6 @@ class TestOrchestratorGuard(unittest.TestCase):
         # Symlink defenses on live plugin dir (with guaranteed cleanup)
         outside_tmp = Path(tempfile.mkdtemp(prefix="_tmp_b2_out_"))
         direct_link = plugin_root / "scripts" / "_tmp_b2_direct_link"
-        direct_pycache = direct_link / "__pycache__"
         interm_link = plugin_root / "scripts" / "_tmp_b2_interm"
         guard_link = plugin_root / "scripts" / "_tmp_b2_guard_link"
         direct_py_link = plugin_root / "scripts" / "_tmp_b2_dir_for_link"
@@ -6117,12 +6116,13 @@ class TestOrchestratorGuard(unittest.TestCase):
         non_tmp_repo = Path("/non_tmp_host/worktrees/cid-a/wt")
         non_tmp_dot_git = non_tmp_repo / ".git"
         orig_is_file, orig_is_dir, orig_is_sym, orig_read_text = Path.is_file, Path.is_dir, Path.is_symlink, Path.read_text
-        with (
-            mock.patch.object(Path, "is_dir", lambda s: False if s == non_tmp_dot_git else orig_is_dir(s)),
-            mock.patch.object(Path, "is_file", lambda s: True if s == non_tmp_dot_git else orig_is_file(s)),
-            mock.patch.object(Path, "is_symlink", lambda s: False if s == non_tmp_dot_git else orig_is_sym(s)),
-            mock.patch.object(Path, "read_text", lambda s, *a, **kw: f"gitdir: {tmp_evil_git}\n" if s == non_tmp_dot_git else orig_read_text(s, *a, **kw)),
-        ):
+        import contextlib
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(Path, "is_dir", lambda s: False if s == non_tmp_dot_git else orig_is_dir(s)))
+            stack.enter_context(mock.patch.object(Path, "is_file", lambda s: True if s == non_tmp_dot_git else orig_is_file(s)))
+            stack.enter_context(mock.patch.object(Path, "is_symlink", lambda s: False if s == non_tmp_dot_git else orig_is_sym(s)))
+            stack.enter_context(mock.patch.object(Path, "read_text", lambda s, *a, **kw: f"gitdir: {tmp_evil_git}\n" if s == non_tmp_dot_git else orig_read_text(s, *a, **kw)))
             self.assertIsNone(guard_identity._resolve_git_common_dir(non_tmp_repo))
 
         # 2. Dual-/worktrees/ session isolation: distinct /worktrees/<cid-A> vs /worktrees/<cid-B> cannot match or claim sibling metadata

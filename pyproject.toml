@@ -1,0 +1,17 @@
+[tool.ruff]
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["F", "B", "E402", "E9", "W", "RUF100"]
+
+[tool.mypy]
+python_version = "3.10"
+explicit_package_bases = true
+mypy_path = [".agents/plugins/philharmonic_orchestra/scripts"]
+files = [
+    ".agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py",
+    ".agents/plugins/philharmonic_orchestra/scripts/guard",
+]
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true

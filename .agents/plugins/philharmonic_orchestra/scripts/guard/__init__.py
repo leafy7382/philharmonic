@@ -1,7 +1,15 @@
 """Deterministic enforcement and workspace permission hook package for Philharmonic."""
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from guard.cli import CLI_MODES, main
+    from guard.constants import PROJECT_ROOT, SCRIPT_DIR
+    from guard.identity import handle_pre_invocation, register_subagent
+    from guard.policies import handle_pre_tool
+    from guard.state_store import state_transaction
+    from guard.verification import audit_diff_text, handle_post_tool, handle_stop, validate_subagent_report
 
 __all__ = (
     "CLI_MODES",

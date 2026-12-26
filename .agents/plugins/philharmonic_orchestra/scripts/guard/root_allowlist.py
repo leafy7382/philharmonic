@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json, os, re, stat
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from guard.types import GuardState, HookPayload
 
 from guard.ast_guard import _check_test_runner_args, _is_safe_py_compile_invocation, _is_test_command
 from guard.constants import PROJECT_ROOT
@@ -56,7 +58,7 @@ _READONLY_VERB_BLOCKED_FLAGS: Dict[str, Tuple[frozenset[str], str]] = {
 }
 
 
-def _is_safe_git_path(tok: str, eff_dir: str, payload: Dict[str, Any], *, allow_scratch_or_tmp: bool = False) -> bool:
+def _is_safe_git_path(tok: str, eff_dir: str, payload: HookPayload, *, allow_scratch_or_tmp: bool = False) -> bool:
     """Return True if tok is a safe non-expanded, non-state path for git add/commit."""
     if not tok or tok == "-" or tok.startswith(":") or _has_shell_path_expansion(tok):
         return False
@@ -85,7 +87,7 @@ def _is_valid_git_ref(ref: str, *, allow_colon_refspec: bool = False) -> bool:
     return bool(parts) and len(parts) <= 2 and all(bool(p) and not p.startswith(("/", ".agents")) and not p.endswith("/") and bool(_GIT_PUSH_REF_RE.fullmatch(p)) for p in parts)
 
 
-def _is_safe_git_remote(remote: str, eff_p: Path, payload: Dict[str, Any]) -> bool:
+def _is_safe_git_remote(remote: str, eff_p: Path, payload: HookPayload) -> bool:
     """Return True if remote is a configured non-local remote in the repository config."""
     if not _GIT_PUSH_REMOTE_RE.fullmatch(remote) or ".." in remote:
         return False
@@ -111,7 +113,7 @@ def _is_safe_git_remote(remote: str, eff_p: Path, payload: Dict[str, Any]) -> bo
         return False
 
 
-def _is_safe_worktree_path(tok: str, eff_dir: str, payload: Dict[str, Any]) -> bool:
+def _is_safe_worktree_path(tok: str, eff_dir: str, payload: HookPayload) -> bool:
     """Return True if tok is a safe non-state worktree directory inside workspace or direct sibling of PROJECT_ROOT."""
     if not tok or tok == "-" or tok.startswith(":") or _has_shell_path_expansion(tok):
         return False
@@ -134,7 +136,7 @@ def _is_safe_worktree_path(tok: str, eff_dir: str, payload: Dict[str, Any]) -> b
     return res_path.parent == proj_root.parent or any(r in res_path.parents for r in ws_roots)
 
 
-def _is_safe_git_stage_or_commit(arg_tokens: List[str], cur_dir: str, payload: Dict[str, Any]) -> bool:
+def _is_safe_git_stage_or_commit(arg_tokens: List[str], cur_dir: str, payload: HookPayload) -> bool:
     """Closed-world check for safe non-destructive git mutations on Root."""
     parsed = _parse_git_tokens(arg_tokens, cur_dir, payload, require_allowed_roots=True, allow_git_dir=False) if arg_tokens else None
     if parsed is None:
@@ -210,7 +212,7 @@ def _is_safe_readonly_verb_invocation(v_name: str, v_args: List[str], v_uq: Opti
 
 
 def _is_safe_scratch_shell_subcmd(
-    sc: str, cwd: str, payload: Dict[str, Any], state: Dict[str, Any], *, require_doc_ext: bool = False, parsed_sub: Optional[ParsedSubcmd] = None
+    sc: str, cwd: str, payload: HookPayload, state: GuardState, *, require_doc_ext: bool = False, parsed_sub: Optional[ParsedSubcmd] = None
 ) -> bool:
     """Return True if a mutating subcommand is solely tee/touch/mkdir targeting non-state scratch paths."""
     if parsed_sub is None:
@@ -238,7 +240,7 @@ def _is_safe_scratch_shell_subcmd(
 
 
 def _is_root_allowlisted_redirs(
-    redir_targets: Tuple[str, ...], cur_dir: str, payload: Dict[str, Any], state: Dict[str, Any],
+    redir_targets: Tuple[str, ...], cur_dir: str, payload: HookPayload, state: GuardState,
     *, allow_scratch_writes: bool, require_doc_ext: bool,
 ) -> bool:
     """Validate redirection write targets against scratch-only root/subagent allowlist."""
@@ -254,7 +256,7 @@ def _is_root_allowlisted_redirs(
 
 
 def _is_root_allowlisted_subcmd(
-    sub: ParsedSubcmd, cur_dir: str, payload: Dict[str, Any], state: Dict[str, Any],
+    sub: ParsedSubcmd, cur_dir: str, payload: HookPayload, state: GuardState,
     *, is_piped_in: bool, allow_scratch_writes: bool, require_doc_ext: bool, allow_git_commit: bool,
 ) -> Tuple[bool, str]:
     """Validate a single subcommand against the closed-world root allowlist; return (allowed, new_cur_dir)."""
@@ -318,7 +320,7 @@ def _is_root_allowlisted_subcmd(
 
 
 def _is_root_allowlisted_command(
-    cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any],
+    cmd: str, sub_cmds: List[str], cwd: str, payload: HookPayload, state: GuardState,
     *, allow_scratch_writes: bool = True, require_doc_ext: bool = False, allow_git_commit: bool = True,
     parsed: Optional[ParsedCommand] = None,
 ) -> bool:
@@ -358,7 +360,7 @@ def _is_root_allowlisted_command(
 
 
 def _is_readonly_subagent_allowlisted_command(
-    cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any],
+    cmd: str, sub_cmds: List[str], cwd: str, payload: HookPayload, state: GuardState,
     *, allow_scratch_writes: bool = False, parsed: Optional[ParsedCommand] = None,
 ) -> bool:
     """Closed-world allowlist for strict read-only (scout/verifier/reviewer/judge) and scratch-only (research/council) subagents."""
@@ -383,7 +385,7 @@ def _is_under_root(path_str: str, root: Optional[Path]) -> bool:
 
 
 def _is_safe_scratch_python_script_invocation(
-    cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any], mentions_state: bool,
+    cmd: str, sub_cmds: List[str], cwd: str, payload: HookPayload, state: GuardState, mentions_state: bool,
     *, parsed: Optional[ParsedCommand] = None,
 ) -> bool:
     """Return True only for a clean python/python3 <script.py> invocation targeting allowed scratch/ paths."""

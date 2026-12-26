@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json, os, re, sys
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, cast
+
+from guard.types import DoctorReport, GuardState, HookPayload, HookResponse, ModelAuditSummary, ModelEscalation
 
 _ESCALATION_MODEL_RE = re.compile(r"(?:tiered-high|xhigh|(?<![a-z0-9])max(?![a-z0-9])|opus|sonnet|\bpro\b|neon|carbon|argon)", re.I)
 
 
-def _audit_subagent_models(payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+def _audit_subagent_models(payload: HookPayload, state: GuardState) -> ModelAuditSummary:
     """Audit sibling subagent transcripts for unexpected heavy-model escalation."""
     from pathlib import Path
     subagents, art = state.get("subagents"), payload.get("artifactDirectoryPath")
@@ -20,7 +22,8 @@ def _audit_subagent_models(payload: Dict[str, Any], state: Dict[str, Any]) -> Di
     brain_dir = resolved_art.parent if resolved_art.parent.name == "brain" else None
     if brain_dir is None:
         return {"checked": 0, "escalations": []}
-    checked, escalations = 0, []
+    checked = 0
+    escalations: List[ModelEscalation] = []
     for cid, meta in subagents.items():
         if not isinstance(meta, dict):
             continue
@@ -56,7 +59,7 @@ def _audit_subagent_models(payload: Dict[str, Any], state: Dict[str, Any]) -> Di
     return {"checked": checked, "escalations": escalations}
 
 
-def _cli_status(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _cli_status(payload: HookPayload) -> Dict[str, Any]:
     from guard.constants import PROJECT_ROOT
     from guard.model_tiers import get_model_runtime_config
     from guard.state_store import _current_invocation_key, _get_circuit_breaker, _get_test_receipt, _load_state, _state_file_path
@@ -66,14 +69,14 @@ def _cli_status(payload: Dict[str, Any]) -> Dict[str, Any]:
     subagents_summary: Dict[str, Any] = {}
     for cid, meta in (state.get("subagents") or {}).items():
         if isinstance(meta, dict):
-            entry = dict(meta)
+            entry: Dict[str, Any] = dict(meta)
             entry.setdefault("status", "unknown")
             if entry.get("review_lens") and "reviewLens" not in entry:
                 entry["reviewLens"] = entry["review_lens"]
             subagents_summary[cid] = entry
         else:
             subagents_summary[cid] = meta
-    receipt = dict(_get_test_receipt(state, payload))
+    receipt: Dict[str, Any] = dict(_get_test_receipt(state, payload))
     receipt.setdefault("mutationEpoch", receipt.get("mutation_epoch", 0))
     return {
         "projectRoot": str(PROJECT_ROOT), "stateFile": str(_state_file_path(payload)),
@@ -88,7 +91,7 @@ def _cli_status(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _cli_toggle_active(payload: Dict[str, Any], active: bool) -> Dict[str, Any]:
+def _cli_toggle_active(payload: HookPayload, active: bool) -> Dict[str, Any]:
     from guard.state_store import _load_state, _save_state, _state_file_path, state_transaction
     with state_transaction(payload):
         state, state_path = _load_state(payload), _state_file_path(payload)
@@ -97,18 +100,18 @@ def _cli_toggle_active(payload: Dict[str, Any], active: bool) -> Dict[str, Any]:
         return {"status": "activated" if active else "deactivated", "active": active, "state_path": str(state_path)}
 
 
-def _cli_activate(payload: Dict[str, Any]) -> Dict[str, Any]: return _cli_toggle_active(payload, True)
-def _cli_deactivate(payload: Dict[str, Any]) -> Dict[str, Any]: return _cli_toggle_active(payload, False)
+def _cli_activate(payload: HookPayload) -> Dict[str, Any]: return _cli_toggle_active(payload, True)
+def _cli_deactivate(payload: HookPayload) -> Dict[str, Any]: return _cli_toggle_active(payload, False)
 
 
-def _cli_reset(payload: Dict[str, Any]) -> Dict[str, Any]:
+def _cli_reset(payload: HookPayload) -> Dict[str, Any]:
     from guard.state_store import _default_state, _save_state, _state_file_path, state_transaction
     with state_transaction(payload):
         _save_state(payload, _default_state())
         return {"status": "reset", "stateFile": str(_state_file_path(payload))}
 
 
-def _cli_doctor(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _cli_doctor(payload: Optional[HookPayload] = None) -> DoctorReport:
     from guard.constants import PROJECT_ROOT
     from guard.model_tiers import get_model_runtime_config, validate_model_config
     plugin_dir = PROJECT_ROOT / ".agents" / "plugins" / "philharmonic_orchestra"
@@ -148,10 +151,10 @@ def _cli_doctor(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
 
 
 CLI_MODES = {"status", "reset", "activate", "deactivate"}
-_CLI_HANDLERS: Dict[str, Callable[[Dict[str, Any]], Dict[str, Any]]] = {"status": _cli_status, "reset": _cli_reset, "activate": _cli_activate, "deactivate": _cli_deactivate}
+_CLI_HANDLERS: Dict[str, Callable[[HookPayload], Dict[str, Any]]] = {"status": _cli_status, "reset": _cli_reset, "activate": _cli_activate, "deactivate": _cli_deactivate}
 
 
-def _dispatch_hook(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+def _dispatch_hook(mode: str, payload: HookPayload) -> HookResponse:
     if mode == "pre-invocation":
         from guard.identity import handle_pre_invocation
         return handle_pre_invocation(payload)
@@ -165,7 +168,7 @@ def _dispatch_hook(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
     return handle_pre_tool(payload)
 
 
-def _read_stdin_payload(is_cli_mode: bool) -> Dict[str, Any]:
+def _read_stdin_payload(is_cli_mode: bool) -> HookPayload:
     if sys.stdin is None: return {}
     try:
         if sys.stdin.isatty(): return {}
@@ -178,7 +181,7 @@ def _read_stdin_payload(is_cli_mode: bool) -> Dict[str, Any]:
         except (AttributeError, OSError, ValueError): pass
     try: parsed = json.load(sys.stdin)
     except (json.JSONDecodeError, OSError, ValueError): return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return cast(HookPayload, parsed) if isinstance(parsed, dict) else {}
 
 
 def main() -> None:

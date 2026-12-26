@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from guard.types import GuardState, HookPayload
+
 from guard.constants import (
     ALLOWED_FILES_HEADER_RE, DIR_LIST_TOOLS, MUTATION_TOOLS, NON_CODE_CLEANUP_DIRS,
     NON_CODE_CLEANUP_SUFFIXES, PATH_ARG_KEYS, PLUGIN_CACHE_RM_DIRS, PROJECT_ROOT,
@@ -55,13 +57,13 @@ def _parse_allowed_files_header(prompt_text: str) -> Optional[List[str]]:
     return [] if (len(tokens) == 1 and tokens[0].upper() == "NONE") else tokens
 
 
-def _sibling_brain_entries(payload: Dict[str, Any]) -> Tuple[Optional[Path], Optional[Path], List[Tuple[Path, Dict[str, Any]]]]:
+def _sibling_brain_entries(payload: HookPayload) -> Tuple[Optional[Path], Optional[Path], List[Tuple[Path, GuardState]]]:
     """Return (resolved_art, brain_dir, [(sib_dir, sib_data), ...]) for sibling brain dirs."""
     r = _guard_roots(payload)
     resolved_art, brain_dir = r["resolved_art"], r["brain_dir"]
     if resolved_art is None or brain_dir is None:
         return resolved_art, brain_dir, []
-    entries: List[Tuple[Path, Dict[str, Any]]] = []
+    entries: List[Tuple[Path, GuardState]] = []
     try:
         for sib_dir in brain_dir.iterdir():
             if sib_dir != resolved_art and sib_dir.is_dir() and (sib_state := sib_dir / "orchestrator_state.json").exists():
@@ -72,28 +74,28 @@ def _sibling_brain_entries(payload: Dict[str, Any]) -> Tuple[Optional[Path], Opt
     return resolved_art, brain_dir, entries
 
 
-def _get_subagent_allowed_files(payload: Dict[str, Any], state: Dict[str, Any]) -> Optional[List[str]]:
+def _get_subagent_allowed_files(payload: HookPayload, state: GuardState) -> Optional[List[str]]:
     """Return the per-subagent ALLOWED_FILES list if configured, or None if unrestricted."""
     if not _is_known_subagent(payload, state):
         return None
     cid = str(payload.get("conversationId") or "").strip().lower()
-    sub_info = state["subagents"].get(cid) if isinstance(state.get("subagents"), dict) else None
-    if isinstance(sub_info, dict) and isinstance(sub_info.get("allowed_files"), list):
-        return list(sub_info["allowed_files"])
+    sub_info = subs.get(cid) if isinstance(subs := state.get("subagents"), dict) else None
+    if isinstance(sub_info, dict) and isinstance(af := sub_info.get("allowed_files"), list):
+        return list(af)
     if cid:
         _, brain_dir, sib_entries = _sibling_brain_entries(payload)
         for sib_dir, sib_data in sib_entries:
             sib_subs = sib_data.get("subagents") or {}
             sib_entry = sib_subs.get(cid) if _workspaces_compatible(payload, sib_data, parent_cid=sib_dir.name, brain_root=brain_dir) and isinstance(sib_subs, dict) else None
-            if isinstance(sib_entry, dict) and isinstance(sib_entry.get("allowed_files"), list):
+            if isinstance(sib_entry, dict) and isinstance(sib_af := sib_entry.get("allowed_files"), list):
                 updated_meta = _normalize_subagent_meta(sib_entry)
                 updated_meta["parent_conversation_id"] = sib_data.get("root_conversation_id") or sib_dir.name
                 if state.get("self_subagent_meta") != updated_meta:
                     state["self_subagent_meta"] = updated_meta
                     _save_state(payload, state)
-                return list(sib_entry["allowed_files"])
+                return list(sib_af)
     meta = state.get("self_subagent_meta")
-    return list(meta["allowed_files"]) if isinstance(meta, dict) and isinstance(meta.get("allowed_files"), list) else None
+    return list(maf) if isinstance(meta, dict) and isinstance(maf := meta.get("allowed_files"), list) else None
 
 
 def _is_target_in_allowed_files(target: str, allowed_files: List[str], workspace_paths: Optional[List[str]] = None) -> bool:
@@ -199,7 +201,7 @@ def _rm_target_touches_source_code(target: str, cwd: str) -> bool:
     return False
 
 
-def _is_safe_plugin_cache_rm_target(target: str, cwd: str, payload: Dict[str, Any]) -> bool:
+def _is_safe_plugin_cache_rm_target(target: str, cwd: str, payload: HookPayload) -> bool:
     """Return True iff target is a non-symlink __pycache__/.pytest_cache strictly inside guard plugin roots."""
     if not target or _has_nul_or_surr(target) or _has_shell_path_expansion(target):
         return False
@@ -265,7 +267,7 @@ def _find_allowed_files_overlap(files_a: List[str], files_b: List[str]) -> Optio
     return next(((ra, rb) for ra, pa in norm_a for rb, pb in norm_b if pa == pb or pb in pa.parents or pa in pb.parents), None)
 
 
-def _is_artifact_path(target: str, payload: Dict[str, Any]) -> bool:
+def _is_artifact_path(target: str, payload: HookPayload) -> bool:
     """Return True if target is inside the conversation artifact or brain directory (never worktrees or state files)."""
     if not payload or not isinstance(payload, dict) or not payload.get("artifactDirectoryPath") or not target or _has_nul_or_surr(target):
         return False
@@ -281,7 +283,7 @@ def _is_artifact_path(target: str, payload: Dict[str, Any]) -> bool:
     return any(resolved_target == rt or rt in resolved_target.parents for rt in (r["resolved_art"], r["brain_dir"]) if rt is not None)
 
 
-def _is_worktree_path(target: str, payload: Dict[str, Any]) -> bool:
+def _is_worktree_path(target: str, payload: HookPayload) -> bool:
     """Return True if target is inside a subagent worktree directory."""
     if not target or _has_nul_or_surr(target):
         return False
@@ -301,7 +303,7 @@ def _is_worktree_path(target: str, payload: Dict[str, Any]) -> bool:
     return "/worktrees/" in norm or norm.endswith("/worktrees")
 
 
-def _is_artifact_or_worktree_path(target: str, payload: Dict[str, Any]) -> bool:
+def _is_artifact_or_worktree_path(target: str, payload: HookPayload) -> bool:
     """Return True if target is inside the conversation artifact/brain directory or a subagent worktree."""
     return _is_artifact_path(target, payload) or _is_worktree_path(target, payload)
 
@@ -317,7 +319,7 @@ def _is_tmp_path(target: str) -> bool:
         return False
 
 
-def _is_staging_or_tmp_path(target: str, payload: Dict[str, Any]) -> bool:
+def _is_staging_or_tmp_path(target: str, payload: HookPayload) -> bool:
     """Return True if target is inside artifactDir, /brain/, /tmp/, or a scratch/ directory."""
     return bool(target) and (
         _is_artifact_path(target, payload) or _is_tmp_path(target)
@@ -325,7 +327,7 @@ def _is_staging_or_tmp_path(target: str, payload: Dict[str, Any]) -> bool:
     )
 
 
-def _is_in_allowed_scratch_dir(target: str, payload: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> bool:
+def _is_in_allowed_scratch_dir(target: str, payload: HookPayload, state: Optional[GuardState] = None) -> bool:
     """Return True if target is inside own or parent brain's scratch/ directory (never state files)."""
     if not target or _has_shell_path_expansion(target) or not _is_artifact_path(target, payload):
         return False
@@ -357,7 +359,7 @@ def _is_in_allowed_scratch_dir(target: str, payload: Dict[str, Any], state: Opti
     return False
 
 
-def _is_allowed_research_scratch_write(target: str, payload: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> bool:
+def _is_allowed_research_scratch_write(target: str, payload: HookPayload, state: Optional[GuardState] = None) -> bool:
     """Return True if target is a .md or .txt file inside own or parent brain's scratch/ directory."""
     if not _is_in_allowed_scratch_dir(target, payload, state):
         return False
@@ -465,7 +467,7 @@ def _resolve_with_fallback(path_str: str, base: Path) -> Tuple[Path, Path]:
         return norm_cand, norm_cand
 
 
-def _guard_roots(payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+def _guard_roots(payload: Optional[HookPayload] = None) -> Dict[str, Any]:
     """Compute resolved protected guard/plugin/state/artifact Path anchors."""
     proj_root, script_dir = PROJECT_ROOT.resolve(), SCRIPT_DIR.resolve()
     agents_dir = (proj_root / ".agents").resolve()
@@ -495,7 +497,7 @@ def _has_fail_closed_glob_syntax(target: str) -> bool:
     return _has_nul_or_surr(target) or "[:" in target or "{" in target or "}" in target
 
 
-def _is_guard_plugin_target(target: str, cwd: Optional[str] = None, payload: Optional[Dict[str, Any]] = None) -> bool:
+def _is_guard_plugin_target(target: str, cwd: Optional[str] = None, payload: Optional[HookPayload] = None) -> bool:
     """Return True if target overlaps the philharmonic_orchestra plugin dir, SCRIPT_DIR, .agents/plugins, or .agents/hooks.json."""
     if not target:
         return False
@@ -554,7 +556,7 @@ def _matches_state_glob_parent(parent: Path, name_pat: str, r: Dict[str, Any]) -
     return False
 
 
-def _is_guard_state_target(target: str, payload: Optional[Dict[str, Any]] = None, cwd: Optional[str] = None) -> bool:
+def _is_guard_state_target(target: str, payload: Optional[HookPayload] = None, cwd: Optional[str] = None) -> bool:
     """Return True if target points to or globs orchestrator_state.json/.lock or targets artifactDirectoryPath."""
     if not target:
         return False
@@ -569,6 +571,7 @@ def _is_guard_state_target(target: str, payload: Optional[Dict[str, Any]] = None
     except OSError:
         return False
     r = _guard_roots(payload)
+    base: Optional[Path] = None
     try:
         base = Path(os.path.expanduser(cwd)).resolve() if cwd else None
         resolved_target, norm_cand = _resolve_with_fallback(target, base) if base is not None else (expanded.resolve(), Path(os.path.normpath(str(expanded))))
@@ -603,7 +606,7 @@ def _is_guard_state_target(target: str, payload: Optional[Dict[str, Any]] = None
     return any(_matches_state_glob_parent(resolved_target.parent, cn, r) for cn in (raw_name, resolved_name))
 
 
-def _target_is_ancestor_of_protected_guard(target: str, cwd: str, payload: Optional[Dict[str, Any]] = None) -> bool:
+def _target_is_ancestor_of_protected_guard(target: str, cwd: str, payload: Optional[HookPayload] = None) -> bool:
     """Return True if target is an ancestor of or overlaps protected guard/state/artifact paths."""
     if not target or not isinstance(target, str):
         return False

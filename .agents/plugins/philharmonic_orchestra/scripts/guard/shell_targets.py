@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
+
+from guard.types import HookPayload, HookResponse
 
 from guard.ast_guard import (
     _check_test_runner_args, _extract_pytest_target_check, _is_safe_py_compile_invocation, _is_test_command,
@@ -66,7 +68,7 @@ def _extract_positional_args(
     return list(res.positionals), [v for _, v in res.opt_pairs]
 
 
-def _parse_git_tokens(arg_tokens: List[str], cur_dir: str, payload: Dict[str, Any], *, require_allowed_roots: bool = False, allow_git_dir: bool = True) -> Optional[Tuple[str, List[str], str]]:
+def _parse_git_tokens(arg_tokens: List[str], cur_dir: str, payload: HookPayload, *, require_allowed_roots: bool = False, allow_git_dir: bool = True) -> Optional[Tuple[str, List[str], str]]:
     """Parse git global options and return (subcmd, sub_args, eff_dir) or None if unsafe."""
     subcmd, sub_args, eff_dir, skip_opt = "", [], cur_dir, ""
     def _bad_opt(t: str, in_sub: bool = False) -> bool:
@@ -106,7 +108,7 @@ def _parse_git_tokens(arg_tokens: List[str], cur_dir: str, payload: Dict[str, An
     return subcmd, sub_args, eff_dir
 
 
-def _is_safe_readonly_git_tokens(arg_tokens: List[str], cur_dir: str, payload: Dict[str, Any]) -> bool:
+def _is_safe_readonly_git_tokens(arg_tokens: List[str], cur_dir: str, payload: HookPayload) -> bool:
     """Closed-world check for read-only git subcommands."""
     if not arg_tokens: return True
     if (parsed := _parse_git_tokens(arg_tokens, cur_dir, payload)) is None: return False
@@ -151,7 +153,7 @@ def _is_safe_readonly_git_tokens(arg_tokens: List[str], cur_dir: str, payload: D
     return subcmd == "fsck" and not walk_cli_flags(sub_args, FlagSpec(bad_opts=frozenset({"--lost-found"}), stop_at_dd=False, gnu_abbrev=True)).bad_hit
 
 
-def _is_safe_linter_subcmd(verb: str, arg_tokens: List[str], cur_dir: str, payload: Dict[str, Any], *, is_piped_in: bool, has_input_redir: bool, cwd_unknown: bool) -> bool:
+def _is_safe_linter_subcmd(verb: str, arg_tokens: List[str], cur_dir: str, payload: HookPayload, *, is_piped_in: bool, has_input_redir: bool, cwd_unknown: bool) -> bool:
     """Validate read-only linter/typechecker invocations."""
     if cwd_unknown or is_piped_in or has_input_redir or _is_guard_plugin_cwd(cur_dir) or _is_staging_or_tmp_path(_resolve_cmd_target(".", cur_dir), payload): return False
     if walk_cli_flags(arg_tokens, FlagSpec(bad_opts=_BAD_LINTER_OPTS, bad_short_chars="oic", stop_at_dd=False, gnu_abbrev=True)).bad_hit: return False
@@ -216,7 +218,7 @@ def _sed_script_has_unsafe_cmd(script: str) -> bool:
     return False
 
 
-def _is_protected_guard_target(target: str, eff_cwd: str, payload: Dict[str, Any]) -> bool:
+def _is_protected_guard_target(target: str, eff_cwd: str, payload: HookPayload) -> bool:
     return (
         _is_guard_plugin_target(target, eff_cwd)
         or _is_guard_state_target(target, payload=payload, cwd=eff_cwd)
@@ -225,13 +227,13 @@ def _is_protected_guard_target(target: str, eff_cwd: str, payload: Dict[str, Any
 
 
 def _flag_protected_candidates(
-    candidates: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+    candidates: List[str], eff_cwd: str, payload: HookPayload, guard_sentinel: str
 ) -> List[str]:
     return [guard_sentinel] if any(c and _is_protected_guard_target(c, eff_cwd, payload) for c in candidates) else []
 
 
 def _extract_perm_mutator_targets(
-    verb: str, args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+    verb: str, args: List[str], eff_cwd: str, payload: HookPayload, guard_sentinel: str
 ) -> Tuple[List[str], bool]:
     """Extract write targets and unverifiable flag for chmod/chown/chgrp."""
     has_ref = after_dd = skip_ref = False
@@ -263,7 +265,7 @@ def _extract_perm_mutator_targets(
 
 
 def _extract_copy_move_targets(
-    verb: str, args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+    verb: str, args: List[str], eff_cwd: str, payload: HookPayload, guard_sentinel: str
 ) -> Tuple[List[str], bool]:
     """Extract write targets and unverifiable flag for cp/mv/ln/install."""
     cm_bad = frozenset({"-s", "--symbolic-link", "-l", "--link"}) if verb == "cp" else (frozenset({"--strip-program"}) if verb == "install" else frozenset())
@@ -306,7 +308,7 @@ def _extract_copy_move_targets(
 
 
 def _extract_sed_targets(
-    args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+    args: List[str], eff_cwd: str, payload: HookPayload, guard_sentinel: str
 ) -> Tuple[List[str], bool]:
     """Extract write targets and unverifiable flag for sed invocations."""
     in_place = has_f = saw_ef = after_dd = False
@@ -364,7 +366,7 @@ def _extract_sed_targets(
 
 
 def _extract_python_subcmd_targets(
-    sub: ParsedSubcmd, eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str,
+    sub: ParsedSubcmd, eff_cwd: str, payload: HookPayload, guard_sentinel: str,
     *, is_piped_in: bool, has_in_redir: bool, cwd_unknown: bool,
 ) -> Tuple[List[str], bool]:
     """Extract write targets and unverifiable flag for python*/pypy* invocations."""
@@ -397,10 +399,11 @@ def _extract_python_subcmd_targets(
 
 
 def _extract_find_subcmd_targets(
-    args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+    args: List[str], eff_cwd: str, payload: HookPayload, guard_sentinel: str
 ) -> Tuple[List[str], bool]:
     """Validate find arguments and -exec subcommands."""
-    in_exec, ex_t, bad = False, [], False
+    in_exec, bad = False, False
+    ex_t: List[str] = []
     for ft in args:
         if in_exec and ft in {";", "+"}:
             iv, iraw, _, iunv = _unwrap_shell_command_tokens_with_raw(ex_t)
@@ -418,7 +421,7 @@ def _extract_find_subcmd_targets(
 
 
 def _extract_xargs_subcmd_targets(
-    args: List[str], eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str
+    args: List[str], eff_cwd: str, payload: HookPayload, guard_sentinel: str
 ) -> Tuple[List[str], bool]:
     """Validate xargs target command against SAFE_XARGS_READONLY_CMDS."""
     xw = walk_cli_flags(
@@ -436,7 +439,7 @@ def _extract_xargs_subcmd_targets(
 
 
 def _extract_other_verb_targets(
-    sub: ParsedSubcmd, eff_cwd: str, payload: Dict[str, Any], guard_sentinel: str,
+    sub: ParsedSubcmd, eff_cwd: str, payload: HookPayload, guard_sentinel: str,
     *, is_piped_in: bool, has_in_redir: bool, cwd_unknown: bool,
 ) -> Tuple[List[str], bool]:
     """Handle dev-meta, test runners, linters, readonly verbs, find, xargs, and unknown verbs."""
@@ -460,9 +463,10 @@ def _extract_other_verb_targets(
     return _flag_protected_candidates(args, eff_cwd, payload, guard_sentinel), True
 
 
-def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", payload: Optional[Dict[str, Any]] = None, *, check_unclosed: bool = True, parsed: Optional[ParsedCommand] = None) -> Tuple[List[str], bool]:
+def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", payload: Optional[HookPayload] = None, *, check_unclosed: bool = True, parsed: Optional[ParsedCommand] = None) -> Tuple[List[str], bool]:
     """Extract shell write targets and detect unverifiable mutating or nested shell execution commands."""
-    guard_sentinel, safe_payload = _guard_state_sentinel(), (payload if isinstance(payload, dict) else {})
+    guard_sentinel = _guard_state_sentinel()
+    safe_payload: HookPayload = payload if isinstance(payload, dict) else {}
     p = parsed if parsed is not None else parse_shell_command(cmd)
     eff_p = p if (p.cleaned or not sub_cmds) else parse_shell_command(" ; ".join(sub_cmds))
     write_targets: List[str] = list(p.redir_targets) if not sub_cmds else []
@@ -576,7 +580,7 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
     return write_targets, has_unv or any(_has_shell_path_expansion(wt) for wt in write_targets)
 
 
-def _is_mutating_or_wrapper_shell_subcmd(sc: str, cwd: str = "", payload: Optional[Dict[str, Any]] = None, *, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
+def _is_mutating_or_wrapper_shell_subcmd(sc: str, cwd: str = "", payload: Optional[HookPayload] = None, *, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     """Return True if a shell subcommand uses a mutating verb or shell/exec wrapper (beyond pure redirs on readonly verbs)."""
     if parsed_sub is not None:
         p = ParsedCommand(parsed_sub.raw, parsed_sub.raw, parsed_sub.unquoted, False, False, bool(parsed_sub.subshell_opens or parsed_sub.subshell_closes), False, False, False, False, False, parsed_sub.redir_targets, (parsed_sub,), parsed_sub.has_named_fd)
@@ -587,7 +591,7 @@ def _is_mutating_or_wrapper_shell_subcmd(sc: str, cwd: str = "", payload: Option
     return True if unv else (bool(wts) and (not p.subcmds or p.subcmds[0].verb not in SAFE_READONLY_SHELL_VERBS))
 
 
-def _validate_shell_allowlist(cmd: str, sub_cmds: List[str], cwd: str, allowed_files: List[str], payload: Dict[str, Any], allowlist_label: str = "ALLOWED_FILES", *, parsed: Optional[ParsedCommand] = None) -> Optional[Dict[str, Any]]:
+def _validate_shell_allowlist(cmd: str, sub_cmds: List[str], cwd: str, allowed_files: List[str], payload: HookPayload, allowlist_label: str = "ALLOWED_FILES", *, parsed: Optional[ParsedCommand] = None) -> Optional[HookResponse]:
     """Validate shell write targets and mutating/wrapper commands against an allowlist."""
     write_targets, has_unverifiable_mut = _extract_shell_write_targets(cmd, sub_cmds, cwd=cwd, payload=payload, parsed=parsed)
     if has_unverifiable_mut:

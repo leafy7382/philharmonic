@@ -1,0 +1,93 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-and-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint and typecheck tools
+        run: python -m pip install --disable-pip-version-check ruff==0.17.5 mypy==2.4.1 pyright==1.1.414
+
+      - name: Ruff
+        run: ruff check .agents/plugins/philharmonic_orchestra/scripts tests
+
+      - name: Mypy
+        run: mypy
+
+      - name: Pyright
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=$(find .agents/plugins/philharmonic_orchestra/scripts -maxdepth 2 -name '*.py' | wc -l | tr -d ' ')
+          pyright -p .agents/plugins/philharmonic_orchestra/scripts --stats | tee pyright.log
+          grep -Fxq "Total files checked: ${expected}" pyright.log
+
+  py38-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Python 3.8 runtime compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -i -v "$PWD:/work:ro" -w /work -e PYTHONPYCACHEPREFIX=/tmp/pycache python:3.8-slim bash -euo pipefail <<'EOF'
+          python -m py_compile .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py .agents/plugins/philharmonic_orchestra/scripts/guard/*.py
+          PYTHONPATH=.agents/plugins/philharmonic_orchestra/scripts python - <<'PY'
+          import importlib, pathlib, typing
+          import guard.types as gt
+
+          for p in sorted(pathlib.Path(".agents/plugins/philharmonic_orchestra/scripts/guard").glob("*.py")):
+              mod = "guard" if p.stem == "__init__" else f"guard.{p.stem}"
+              importlib.import_module(mod)
+          for cls in (gt.HookPayload, gt.HookResponse, gt.GuardState, gt.SubagentRecord, gt.SwarmWorkerRecord, gt.DoctorReport):
+              typing.get_type_hints(cls)
+          PY
+          python .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py doctor < /dev/null \
+            | python -c 'import json, sys; r = json.load(sys.stdin); print(json.dumps(r, indent=2)); sys.exit(0 if r.get("healthy") and not r.get("issues") else 1)'
+          EOF
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Guard doctor self-check
+        shell: bash
+        run: |
+          set -euo pipefail
+          python .agents/plugins/philharmonic_orchestra/scripts/orchestrator_guard.py doctor < /dev/null \
+            | python -c 'import json, sys; report = json.load(sys.stdin); print(json.dumps(report, indent=2)); sys.exit(0 if report.get("healthy") and not report.get("issues") else 1)'
+
+      - name: Unit tests (stdlib unittest)
+        run: python -m unittest tests/test_orchestrator_guard.py -q
+
+      - name: Shell oracle tests (pytest)
+        run: |
+          python -m pip install --disable-pip-version-check pytest==9.2.0
+          python -m pytest tests/test_shell_oracle.py -q

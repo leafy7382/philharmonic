@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Dict, FrozenSet, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Dict, FrozenSet, Iterator, List, NamedTuple, Optional, Sequence, Tuple
+
+from guard.types import GuardState, HookPayload
 
 from guard.constants import PROJECT_ROOT, TEST_CMD_START_RE, TRIVIAL_EVAL_CMD_RE, TRIVIAL_TEST_FLAG_RE
 from guard.identity import _resolved_workspace_paths
@@ -101,7 +103,7 @@ def _has_nul_or_surrogate_input(text: str) -> bool:
     return any(bool(_ANSI_NUL_SURR_RE.search(folded[s + 2 : e])) for kind, s, e, _ in _iter_shell_spans(folded) if kind == "ansi")
 
 
-def _payload_has_raw_cr(cmd: str, payload: Optional[Dict[str, Any]]) -> bool:
+def _payload_has_raw_cr(cmd: str, payload: Optional[HookPayload]) -> bool:
     if not isinstance(payload, dict) or not isinstance(tc := payload.get("toolCall"), dict) or not isinstance(ar := tc.get("args"), dict): return False
     return isinstance(rc := ar.get("CommandLine"), str) and "\r" in rc and (not cmd or rc.strip() == cmd.strip())
 
@@ -196,7 +198,9 @@ def _split_shell_tokens_raw_with_meta(text: str, *, _preprocessed: bool = False)
     """Lex a shell string into (dequoted_token, is_unquoted_redir_op, is_unquoted_token) tuples."""
     if not _preprocessed: text = _fold_shell_line_continuations(_preprocess_shell_heredocs_and_comments(text)[0])
     if not text: return []
-    tokens, current, has_token, saw_quote, i, n = [], [], False, False, 0, len(text)
+    tokens: List[Tuple[str, bool, bool]] = []
+    current: List[str] = []
+    has_token, saw_quote, i, n = False, False, 0, len(text)
 
     def _flush() -> None:
         nonlocal current, has_token, saw_quote
@@ -416,7 +420,7 @@ def walk_cli_flags(args: Sequence[str], spec: FlagSpec) -> FlagWalkResult:
 
 
 def _is_workspace_venv_runner(
-    raw_verb: str, cwd: str = "", payload: Optional[Dict[str, Any]] = None,
+    raw_verb: str, cwd: str = "", payload: Optional[HookPayload] = None,
 ) -> bool:
     """Return True if raw_verb is an existing workspace-local venv python/pytest executable."""
     if not raw_verb or "/" not in raw_verb or raw_verb.startswith("~") or _has_nul_or_surrogate_input(raw_verb):
@@ -455,7 +459,7 @@ def _is_workspace_venv_runner(
 
 
 def _is_canonical_cmd_path(
-    verb: str, raw_tok: str, *, cwd: str = "", payload: Optional[Dict[str, Any]] = None,
+    verb: str, raw_tok: str, *, cwd: str = "", payload: Optional[HookPayload] = None,
 ) -> bool:
     """Return True if raw_tok is bare or in /bin, /usr/bin, /usr/local/bin (or sys.executable / workspace venv runner)."""
     if "/" not in raw_tok:
@@ -774,7 +778,9 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
     unquoted = "".join('""' if k == "dq" else ("''" if k in ("sq", "ansi") else cleaned[s:e]) for k, s, e, _ in spans)
     has_cmd_subst = has_h_subst or any(("`" in seg or "$(" in seg or (k == "raw" and ("<(" in seg or ">(" in seg))) for k, s, e, _ in spans if k in ("raw", "dq") for seg in (cleaned[s:e],))
 
-    raw_parts, prec, last_start, skip_until, has_or = [], None, 0, 0, False
+    raw_parts: List[Tuple[Optional[str], str]] = []
+    prec: Optional[str] = None
+    last_start, skip_until, has_or = 0, 0, False
     for k, s, e, _ in spans:
         if k != "raw": continue
         for i in range(s, e):
@@ -817,7 +823,9 @@ def parse_shell_command(cmd: str) -> ParsedCommand:
         raw_parts.append((prec, tail))
 
     has_masking = any(d in ("||", "&") or (d in ("|", "|&", ";", "\n") and p and _SHELL_MASKING_TAIL_RE.match(p)) for d, p in raw_parts)
-    subcmds, all_redirs, pipe_depth, subst_depth = [], [], 0, 0
+    subcmds: List[ParsedSubcmd] = []
+    all_redirs: List[str] = []
+    pipe_depth, subst_depth = 0, 0
     for idx, (p_delim, sc) in enumerate(raw_parts):
         if not sc: continue
         next_delim = raw_parts[idx + 1][0] if idx + 1 < len(raw_parts) else None
@@ -930,7 +938,8 @@ def _is_git_only_command(cmd: str, *, parsed: Optional[ParsedCommand] = None, pa
 def _is_safe_git_inspection_command(cmd: str, *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     p = None if parsed_sub is not None else (parsed if parsed is not None else (parse_shell_command(cmd) if cmd else None))
     subs = (parsed_sub,) if parsed_sub is not None else (p.subcmds if p is not None else ())
-    if not subs or (parsed_sub.redir_targets if parsed_sub is not None else p.redir_targets) or not _is_git_only_command(cmd, parsed=p, parsed_sub=parsed_sub): return False
+    redir_targets = parsed_sub.redir_targets if parsed_sub is not None else (p.redir_targets if p is not None else ())
+    if not subs or redir_targets or not _is_git_only_command(cmd, parsed=p, parsed_sub=parsed_sub): return False
     bad_opts = frozenset({"-c", "--output", "--ext-diff", "--exec-path", "--config-env", "--no-index", "--upload-pack", "--receive-pack", "--open-files-in-pager"})
     for s in subs:
         if (git_p := _parse_git_subcmd_tokens(s.raw, allow_config_flags=False, parsed_sub=s)) is None or git_p[0] not in {"status", "diff", "log"}: return False
@@ -1100,8 +1109,9 @@ def _match_declared_eval_sub_pair(s: ParsedSubcmd, d_sub: ParsedSubcmd, *, is_la
     return not (check_next and is_last and s.next_delim in ("|", "|&", ";", "\n", "||", "&"))
 
 
-def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str, Any], *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
+def _is_declared_eval_command(cmd: str, state: GuardState, payload: HookPayload, *, parsed: Optional[ParsedCommand] = None, parsed_sub: Optional[ParsedSubcmd] = None) -> bool:
     """Return True if cmd invokes a non-trivial, non-mutating declared EVAL_CMD without shell-chaining bypasses."""
+    subs: Tuple[ParsedSubcmd, ...]
     if parsed_sub is not None:
         if "$(" in parsed_sub.raw or "`" in parsed_sub.raw or _is_unsafe_eval_command(parsed_sub.raw, parsed_sub=parsed_sub): return False
         subs, check_next = (parsed_sub,), False
@@ -1121,7 +1131,7 @@ def _is_declared_eval_command(cmd: str, state: Dict[str, Any], payload: Dict[str
         if d and not _is_trivial_eval_command(d) and not _is_unsafe_eval_command(d)
     ]
     if not declared: return False
-    safe_payload = payload if isinstance(payload, dict) else {}
+    safe_payload: HookPayload = payload if isinstance(payload, dict) else {}
     ws_roots = _resolved_workspace_paths(safe_payload.get("workspacePaths"))
     eval_roots = [PROJECT_ROOT.resolve(), *ws_roots]
     matched_eval, cur_eval_dir, idx = False, str(eval_roots[0]), 0

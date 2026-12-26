@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json, os, posixpath, re, time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple, cast
+
+from guard.types import CircuitBreakerState, GuardState, HookPayload, HookResponse, SubagentRecord
 
 from guard.constants import (
     ALLOWED_SYSTEM_PATH_PREFIXES, CONTEXT_CHECKPOINT_INVOCATION_INTERVAL, CONTEXT_CHECKPOINT_SPAWN_INTERVAL,
@@ -12,7 +14,9 @@ from guard.constants import (
     SUBAGENT_SPAWN_RE, UUID_RE,
 )
 from guard.state_store import (
-    _SUBAGENT_CONTRACT_HDR_RE, _SUBAGENT_CONTRACT_TASK_RE, _SUBAGENT_SENDER_RE,
+    _SUBAGENT_CONTRACT_HDR_RE as _SUBAGENT_CONTRACT_HDR_RE,
+    _SUBAGENT_CONTRACT_TASK_RE,
+    _SUBAGENT_SENDER_RE as _SUBAGENT_SENDER_RE,
     _current_invocation_key, _extract_subagent_transcript_info, _has_other_locked_path,
     _inspect_transcript_start, _load_state, _save_state, _state_file_path,
     _transcript_starts_with_subagent_contract, state_transaction,
@@ -49,7 +53,7 @@ def _first_active_pending_idx(pending: Any) -> Optional[int]:
     return next((i for i, p in enumerate(pending) if isinstance(p, dict) and p.get("status", "active") == "active"), None)
 
 
-def _allowed_roots(payload: Dict[str, Any]) -> List[Path]:
+def _allowed_roots(payload: HookPayload) -> List[Path]:
     """Return all workspace, artifact, brain, and worktree roots permitted for this invocation."""
     roots: List[Path] = [PROJECT_ROOT, *_resolved_workspace_paths(payload.get("workspacePaths"))]
     resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
@@ -151,7 +155,7 @@ def _command_stays_in_workspace(command_line: str, cwd: str, roots: List[Path], 
     return True
 
 
-def _is_parent_orchestrator(cid: str, state: Dict[str, Any]) -> bool:
+def _is_parent_orchestrator(cid: str, state: GuardState) -> bool:
     """Return True if cid is recorded as the root/parent orchestrator."""
     subagents = state.get("subagents")
     if not cid or (isinstance(subagents, dict) and cid in subagents):
@@ -162,9 +166,9 @@ def _is_parent_orchestrator(cid: str, state: Dict[str, Any]) -> bool:
     return isinstance(recorded, list) and any(isinstance(c, str) and c.startswith(prefix) for c in recorded)
 
 
-def _normalize_subagent_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
+def _normalize_subagent_meta(meta: Mapping[str, Any]) -> SubagentRecord:
     """Normalize type/type_name, model_tier, optional cohort/council fields, and active_worktree flag."""
-    normalized = dict(meta)
+    normalized: Dict[str, Any] = dict(meta)
     if "type" in normalized and "type_name" not in normalized:
         normalized["type_name"] = normalized["type"]
     elif "type_name" in normalized and "type" not in normalized:
@@ -185,7 +189,7 @@ def _normalize_subagent_meta(meta: Dict[str, Any]) -> Dict[str, Any]:
         ws = str(normalized.get("workspace") or "").strip().lower()
         if ws in ISOLATED_WORKSPACES or normalized.get("active_branch"):
             normalized["active_worktree"] = bool(normalized.get("active_branch") or ws in ISOLATED_WORKSPACES)
-    return normalized
+    return cast(SubagentRecord, normalized)
 
 
 def _resolve_git_common_dir(repo_dir: Path) -> Optional[Path]:
@@ -232,7 +236,7 @@ def _resolve_git_common_dir(repo_dir: Path) -> Optional[Path]:
         return None
 
 
-def _is_subagent_worktree_path(ws_path: Path, payload: Dict[str, Any]) -> bool:
+def _is_subagent_worktree_path(ws_path: Path, payload: HookPayload) -> bool:
     """Return True if ws_path is a subagent worktree rather than a root repo checkout under /worktrees/."""
     try:
         res_ws, res_proj = ws_path.resolve(), PROJECT_ROOT.resolve()
@@ -299,18 +303,18 @@ def _workspaces_compatible(
     return False
 
 
-def _read_sibling_snapshot(sibling_state_path: Path) -> Optional[Dict[str, Any]]:
+def _read_sibling_snapshot(sibling_state_path: Path) -> Optional[GuardState]:
     """Read sibling state safely without acquiring LOCK_SH when another state lock is already held."""
     try:
         if _has_other_locked_path(sibling_state_path):
             data = json.loads(sibling_state_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else None
+            return cast(GuardState, data) if isinstance(data, dict) else None
         return _load_state(sibling_state_path)
     except (OSError, ValueError, json.JSONDecodeError):
         return None
 
 
-def _is_non_subagent_user_session(payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def _is_non_subagent_user_session(payload: HookPayload, state: GuardState) -> bool:
     """Return True when payload/state clearly identifies an independent root user session."""
     if payload.get("isSubagent") is True or _transcript_starts_with_subagent_contract(payload):
         return False
@@ -331,14 +335,14 @@ def _is_non_subagent_user_session(payload: Dict[str, Any], state: Dict[str, Any]
     return isinstance(raw_lui, str) and bool(raw_lui.strip()) and "<SYSTEM_MESSAGE>" not in raw_lui and not _SUBAGENT_CONTRACT_TASK_RE.search(raw_lui) and not _is_slash_command_triggered(payload)
 
 
-def _with_parent_meta(meta: Dict[str, Any], sib_data: Dict[str, Any], sib_path: Path) -> Dict[str, Any]:
+def _with_parent_meta(meta: Mapping[str, Any], sib_data: GuardState, sib_path: Path) -> SubagentRecord:
     """Normalize sibling subagent metadata and attach parent_conversation_id if absent."""
     norm = _normalize_subagent_meta(meta)
     norm.setdefault("parent_conversation_id", sib_data.get("root_conversation_id") or sib_path.parent.name)
     return norm
 
 
-def _claim_sibling_subagent(payload: Dict[str, Any], cid: str, can_claim_pending: bool) -> Optional[Dict[str, Any]]:
+def _claim_sibling_subagent(payload: HookPayload, cid: str, can_claim_pending: bool) -> Optional[SubagentRecord]:
     """Inspect sibling brain states to resolve or claim subagent metadata for cid."""
     resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
     if brain_dir is None or resolved_art is None:
@@ -389,7 +393,7 @@ def _claim_sibling_subagent(payload: Dict[str, Any], cid: str, can_claim_pending
     return None
 
 
-def _is_known_subagent(payload: Dict[str, Any], state: Dict[str, Any], *, persist_self_meta: bool = True) -> bool:
+def _is_known_subagent(payload: HookPayload, state: GuardState, *, persist_self_meta: bool = True) -> bool:
     """Return True if this invocation belongs to a spawned worker subagent."""
     cid = str(payload.get("conversationId") or "").strip().lower()
     if _is_parent_orchestrator(cid, state):
@@ -412,7 +416,7 @@ def _is_known_subagent(payload: Dict[str, Any], state: Dict[str, Any], *, persis
     return any(_is_subagent_worktree_path(p, payload) for p in _resolved_workspace_paths(payload.get("workspacePaths")))
 
 
-def _preclaim_subagent_meta(payload: Dict[str, Any]) -> None:
+def _preclaim_subagent_meta(payload: HookPayload) -> None:
     """Resolve and persist sibling subagent metadata before acquiring state_transaction(payload)."""
     raw_tc = payload.get("toolCall")
     raw_name = raw_tc.get("name") if isinstance(raw_tc, dict) else None
@@ -424,7 +428,7 @@ def _preclaim_subagent_meta(payload: Dict[str, Any]) -> None:
         pre_state.get("self_subagent_meta")
         or _is_non_subagent_user_session(payload, pre_state)
         or _is_parent_orchestrator(cid, pre_state)
-        or (cid and isinstance(pre_state.get("subagents"), dict) and cid in pre_state["subagents"])
+        or (cid and isinstance(pre_subs := pre_state.get("subagents"), dict) and cid in pre_subs)
     ):
         return
     _is_known_subagent(payload, pre_state, persist_self_meta=False)
@@ -436,7 +440,7 @@ def _preclaim_subagent_meta(payload: Dict[str, Any]) -> None:
             _save_state(payload, own_state)
 
 
-def _sync_subagents_from_transcript(payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def _sync_subagents_from_transcript(payload: HookPayload, state: GuardState) -> bool:
     """Scan transcript.jsonl incrementally to pair pending_spawns with conversationIds."""
     transcript_path = payload.get("transcriptPath")
     try:
@@ -445,8 +449,10 @@ def _sync_subagents_from_transcript(payload: Dict[str, Any], state: Dict[str, An
     except (OSError, ValueError):
         return False
 
-    pending: List[Dict[str, Any]] = state.get("pending_spawns") if isinstance(state.get("pending_spawns"), list) else []
-    subagents: Dict[str, Dict[str, Any]] = state.setdefault("subagents", {}) if isinstance(state.get("subagents"), dict) else {}
+    raw_pending = state.get("pending_spawns")
+    pending: List[SubagentRecord] = raw_pending if isinstance(raw_pending, list) else []
+    raw_subs = state.get("subagents")
+    subagents: Dict[str, SubagentRecord] = raw_subs if isinstance(raw_subs, dict) else {}
     state["subagents"] = subagents
     parent_cid = str(payload.get("conversationId") or "").strip().lower()
     changed = False
@@ -496,7 +502,7 @@ def _sync_subagents_from_transcript(payload: Dict[str, Any], state: Dict[str, An
     return changed
 
 
-def _is_explicit_user_slash_command(payload: Dict[str, Any]) -> bool:
+def _is_explicit_user_slash_command(payload: HookPayload) -> bool:
     """Return True iff lastUserInput explicitly invokes /philharmonic and caller is not a subagent."""
     if payload.get("isSubagent") is True:
         return False
@@ -504,7 +510,7 @@ def _is_explicit_user_slash_command(payload: Dict[str, Any]) -> bool:
     return isinstance(user_input, str) and bool(SLASH_COMMAND_RE.search(user_input))
 
 
-def _is_slash_command_triggered(payload: Dict[str, Any]) -> bool:
+def _is_slash_command_triggered(payload: HookPayload) -> bool:
     """Return True if the user prompt or tool call activates the /philharmonic workflow."""
     if payload.get("isSubagent") is True:
         return False
@@ -521,7 +527,8 @@ def _is_slash_command_triggered(payload: Dict[str, Any]) -> bool:
     raw_tc = payload.get("toolCall")
     if isinstance(raw_tc, dict) and raw_tc:
         tool_name = str(raw_tc.get("name") or "").lower()
-        args = raw_tc.get("args") if isinstance(raw_tc.get("args"), dict) else {}
+        raw_args = raw_tc.get("args")
+        args: Dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
         if tool_name in {"read_file", "view_file"}:
             if any(
                 isinstance(args.get(k), str) and str(args.get(k)).replace("\\", "/").endswith("skills/philharmonic/SKILL.md")
@@ -541,7 +548,7 @@ def _is_slash_command_triggered(payload: Dict[str, Any]) -> bool:
     return False
 
 
-def _bind_root_session_if_unset(payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def _bind_root_session_if_unset(payload: HookPayload, state: GuardState) -> bool:
     """Bind root_conversation_id on state when caller is a non-subagent root session and it is unset."""
     cid = str(payload.get("conversationId") or "").strip().lower()
     subagents = state.get("subagents")
@@ -555,7 +562,7 @@ def _bind_root_session_if_unset(payload: Dict[str, Any], state: Dict[str, Any]) 
     return False
 
 
-def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state_path: Optional[Path] = None) -> bool:
+def _ensure_session_active(payload: HookPayload, state: GuardState, state_path: Optional[Path] = None) -> bool:
     """Activate, pass through, or mark inactive based on slash command, subagent, or root session state."""
     def _activate_root() -> bool:
         state["active"] = state["session_evaluated"] = True
@@ -580,26 +587,26 @@ def _ensure_session_active(payload: Dict[str, Any], state: Dict[str, Any], state
     if _is_slash_command_triggered(payload):
         return _activate_root()
     if _is_non_subagent_user_session(payload, state):
-        if _inspect_transcript_start(payload)[2] and state_path is not None and not state_path.exists():
+        if _inspect_transcript_start(payload).is_root_user_input and state_path is not None and not state_path.exists():
             return False
         if not state.get("session_evaluated"):
             state["session_evaluated"], state["active"] = True, False
             if state_path is not None:
                 _save_state(state_path, state)
         return False
-    if state.get("session_evaluated") is not True and (state_path is None or not state_path.exists()) and _inspect_transcript_start(payload)[2]:
+    if state.get("session_evaluated") is not True and (state_path is None or not state_path.exists()) and _inspect_transcript_start(payload).is_root_user_input:
         return False
     return bool(state.get("active", False)) if state.get("session_evaluated") is True else True
 
 
-def _load_active_session_state(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _load_active_session_state(payload: HookPayload) -> Optional[GuardState]:
     """Load state and activate/verify session inside a state_transaction; return state or None if inactive."""
     state_path = _state_file_path(payload)
     state = _load_state(payload)
     return state if _ensure_session_active(payload, state, state_path) else None
 
 
-def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
+def handle_pre_invocation(payload: HookPayload) -> HookResponse:
     """Handle pre-invocation hook: track root/plan state or inject subagent isolation reminder."""
     _preclaim_subagent_meta(payload)
     with state_transaction(payload):
@@ -681,36 +688,37 @@ def handle_pre_invocation(payload: Dict[str, Any]) -> Dict[str, Any]:
         )}]}
 
 
-def _subagent_meta_for_caller(payload: Dict[str, Any], state: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _subagent_meta_for_caller(payload: HookPayload, state: GuardState) -> Optional[SubagentRecord]:
     """Return metadata dict for the active subagent caller, or None."""
     if not _is_known_subagent(payload, state):
         return None
     if isinstance(meta := state.get("self_subagent_meta"), dict):
         return meta
     cid = str(payload.get("conversationId") or "").strip().lower()
-    subagents = state.setdefault("subagents", {}) if isinstance(state.get("subagents"), dict) else {}
+    raw_subs = state.get("subagents")
+    subagents: Dict[str, SubagentRecord] = raw_subs if isinstance(raw_subs, dict) else {}
     state["subagents"] = subagents
     return subagents[cid] if isinstance(subagents.get(cid), dict) else None
 
 
-def _get_subagent_type(payload: Dict[str, Any], state: Dict[str, Any]) -> str:
+def _get_subagent_type(payload: HookPayload, state: GuardState) -> str:
     """Return lowercase subagent type name for the active caller, or empty string."""
     meta = _subagent_meta_for_caller(payload, state)
     t = (meta.get("type_name") or meta.get("type")) if meta is not None else None
     return str(t).strip().lower() if t is not None else ""
 
 
-def _is_scratch_only_subagent(payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def _is_scratch_only_subagent(payload: HookPayload, state: GuardState) -> bool:
     """Return True if the active caller is restricted to scratch-only writes."""
     return _get_subagent_type(payload, state) in SCRATCH_ONLY_SUBAGENT_TYPES
 
 
-def _is_scout_subagent(payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def _is_scout_subagent(payload: HookPayload, state: GuardState) -> bool:
     """Return True if the active caller is a scout subagent."""
     return _get_subagent_type(payload, state) == "scout"
 
 
-def _is_strict_readonly_subagent(payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def _is_strict_readonly_subagent(payload: HookPayload, state: GuardState) -> bool:
     """Return True if the active caller is a strictly read-only subagent."""
     if _get_subagent_type(payload, state) in STRICT_READONLY_SUBAGENT_TYPES:
         return True
@@ -719,8 +727,8 @@ def _is_strict_readonly_subagent(payload: Dict[str, Any], state: Dict[str, Any])
 
 
 def _update_parent_brain_siblings(
-    payload: Dict[str, Any], state: Dict[str, Any], match_cids: Tuple[str, ...],
-    updater: Callable[[Dict[str, Any], Dict[str, Any]], bool],
+    payload: HookPayload, state: GuardState, match_cids: Tuple[str, ...],
+    updater: Callable[[GuardState, Dict[str, SubagentRecord]], bool],
 ) -> None:
     """Apply updater(sib_data, sib_subagents) to matching unlocked sibling brain states."""
     resolved_art, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
@@ -746,7 +754,7 @@ def _update_parent_brain_siblings(
 
 
 def _mark_subagent_status_in_parent_brain(
-    payload: Dict[str, Any], state: Dict[str, Any], child_cid: str, status: str, *, update_local: bool = True
+    payload: HookPayload, state: GuardState, child_cid: str, status: str, *, update_local: bool = True
 ) -> None:
     """Update a subagent's status in its own state (when update_local) and parent brain state if present."""
     if not (norm_cid := (child_cid or "").strip().lower()):
@@ -761,7 +769,7 @@ def _mark_subagent_status_in_parent_brain(
         if local_changed:
             _save_state(payload, state)
 
-    def _update_sib(sib_data: Dict[str, Any], sib_subs: Dict[str, Any]) -> bool:
+    def _update_sib(sib_data: GuardState, sib_subs: Dict[str, SubagentRecord]) -> bool:
         if isinstance(entry := sib_subs.get(norm_cid), dict) and entry.get("status") != status:
             entry["status"] = status
             return True
@@ -771,8 +779,8 @@ def _mark_subagent_status_in_parent_brain(
 
 
 def _apply_cohort_outcome(
-    target_state: Dict[str, Any], child_cid: str, cohort_id: str, outcome: str,
-    error_summary: str = "", *, create_if_missing: bool = False, cb: Optional[Dict[str, Any]] = None,
+    target_state: GuardState, child_cid: str, cohort_id: str, outcome: str,
+    error_summary: str = "", *, create_if_missing: bool = False, cb: Optional[CircuitBreakerState] = None,
 ) -> bool:
     """Update a cohort's succeeded/failed tracking and parent circuit breaker in target_state."""
     cohorts = target_state.setdefault("cohorts", {})
@@ -811,7 +819,7 @@ def _apply_cohort_outcome(
 
 
 def _record_cohort_outcome_in_parent_brain(
-    payload: Dict[str, Any], state: Dict[str, Any], child_cid: str, cohort_id: str,
+    payload: HookPayload, state: GuardState, child_cid: str, cohort_id: str,
     outcome: str, error_summary: str = "", *, update_local: bool = True,
 ) -> None:
     """Record an async Best-of-N subagent completion outcome in parent brain cohorts."""
@@ -821,7 +829,7 @@ def _record_cohort_outcome_in_parent_brain(
     if update_local and _apply_cohort_outcome(state, norm_cid, cohort_id, outcome, error_summary):
         _save_state(payload, state)
 
-    def _update_sib(sib_data: Dict[str, Any], sib_subs: Dict[str, Any]) -> bool:
+    def _update_sib(sib_data: GuardState, sib_subs: Dict[str, SubagentRecord]) -> bool:
         sib_meta = sib_subs.get(conv_cid) if conv_cid else None
         eff = str((sib_meta.get("candidate_id") if isinstance(sib_meta, dict) else None) or norm_cid).strip().lower()
         return _apply_cohort_outcome(sib_data, eff, cohort_id, outcome, error_summary)
@@ -829,13 +837,13 @@ def _record_cohort_outcome_in_parent_brain(
     _update_parent_brain_siblings(payload, state, (norm_cid, conv_cid), _update_sib)
 
 
-def _is_root_orchestrator(payload: Dict[str, Any], state: Optional[Dict[str, Any]] = None) -> bool:
+def _is_root_orchestrator(payload: HookPayload, state: Optional[GuardState] = None) -> bool:
     """Return True when the caller is the root orchestrator."""
     return not _is_known_subagent(payload, state if state is not None else _load_state(payload))
 
 
 def register_subagent(
-    payload: Dict[str, Any], conversation_id: str, type_name: str, model: str,
+    payload: HookPayload, conversation_id: str, type_name: str, model: str,
     workspace: str = "inherit", role: str = "", allowed_files: Optional[List[str]] = None,
     status: Optional[str] = None, spawned_mutation_epoch: Optional[int] = None,
     review_lens: Optional[str] = None, active_worktree: Optional[bool] = None,

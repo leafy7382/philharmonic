@@ -12,7 +12,7 @@ if str(_SCRIPT_DIR) not in sys.path:
 
 if __name__ != "__main__":
     import guard as _guard_pkg
-    from guard import __all__ as _guard_all, main
+    from guard import __all__ as _guard_all
 
     for _sym in _guard_all:
         globals()[_sym] = getattr(_guard_pkg, _sym)
@@ -24,9 +24,12 @@ if __name__ != "__main__":
 def _safe_entrypoint() -> None:
     try:
         main_fn = globals().get("main")
-        if main_fn is None:
-            from guard.cli import main as main_fn
-        main_fn()
+        if not callable(main_fn):
+            from guard.cli import main as cli_main
+
+            cli_main()
+        else:
+            main_fn()
     except (MemoryError, RecursionError) as exc:
         mode = sys.argv[1].lower() if len(sys.argv) > 1 else "pre-tool"
         if mode in {"doctor", "status", "reset", "activate", "deactivate"}:

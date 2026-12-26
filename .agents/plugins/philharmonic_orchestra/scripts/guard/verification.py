@@ -5,7 +5,9 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, cast
+
+from guard.types import CircuitBreakerState, GuardState, HookPayload, HookResponse, SubagentRecord, SwarmWorkerRecord, TestReceipt
 
 from guard.constants import (
     ASSERTION_RE, DOC_EXTENSIONS, HIGH_REASONING_READONLY_TYPES, ISOLATED_WORKSPACES,
@@ -35,7 +37,7 @@ from guard.state_store import (
 
 def is_verification_subagent(
     sub_type: str,
-    meta: Optional[Dict[str, Any]] = None,
+    meta: Optional[Mapping[str, Any]] = None,
     *,
     prompt: str = "",
     model_tier: str = "",
@@ -128,14 +130,14 @@ def _compare_test_blobs(old_text: str, new_text: str, file_name: str, is_diff: b
     return None
 
 
-def _validate_str_keys(d: Dict[str, Any], keys: Tuple[str, ...], ctx: str) -> Optional[Dict[str, Any]]:
+def _validate_str_keys(d: Dict[str, Any], keys: Tuple[str, ...], ctx: str) -> Optional[HookResponse]:
     for key in keys:
         if (val := d.get(key)) is not None and not isinstance(val, str):
             return {"decision": "deny", "reason": f"[ORCHESTRATOR GUARD] Invalid non-string '{key}' {ctx}."}
     return None
 
 
-def _check_test_tampering_in_edit(tool_name: str, args: Dict[str, Any], payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _check_test_tampering_in_edit(tool_name: str, args: Dict[str, Any], payload: HookPayload) -> Optional[HookResponse]:
     """Block edits to test files that delete/comment-out tests/assertions or add skip markers."""
     from guard.path_guards import _extract_target_path, _is_artifact_path
 
@@ -293,7 +295,7 @@ def audit_diff_text(diff_text: str) -> Optional[str]:
     return _check_accumulated(current_file, removed_lines, added_lines)
 
 
-def _current_subagent_meta(payload: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+def _current_subagent_meta(payload: HookPayload, state: GuardState) -> SubagentRecord:
     """Return metadata dictionary for the active subagent caller, if any."""
     meta = state.get("self_subagent_meta")
     if isinstance(meta, dict) and meta:
@@ -376,18 +378,18 @@ def _pending_matches_spec(
 
 
 def _match_pending_spawns_two_pass(
-    candidates: List[Dict[str, Any]],
-    entries: List[Dict[str, Any]],
+    candidates: List[SubagentRecord],
+    entries: List[Any],
     expected_specs: List[Tuple[Optional[str], Optional[str], str]],
     *,
     allow_cohort_only_without_role: bool = False,
     allow_type_fallback: bool = False,
     allow_tail_fallback: bool = False,
-) -> List[Dict[str, Any]]:
+) -> List[SubagentRecord]:
     """Match up to len(entries) active pending spawns via Pass 1 (prompt_hash) and Pass 2 (cohort/role FIFO)."""
     active = [p for p in candidates if isinstance(p, dict) and p.get("status", "active") == "active"]
     max_matches = len(entries)
-    matched_by_idx: Dict[int, Dict[str, Any]] = {}
+    matched_by_idx: Dict[int, SubagentRecord] = {}
     used_ids: set = set()
 
     for idx, (exp_cohort, exp_role, exp_hash) in enumerate(expected_specs[:max_matches]):
@@ -405,7 +407,7 @@ def _match_pending_spawns_two_pass(
         if idx in matched_by_idx:
             continue
         item = entries[idx] if idx < len(entries) and isinstance(entries[idx], dict) else {}
-        chosen: Optional[Dict[str, Any]] = None
+        chosen: Optional[SubagentRecord] = None
         if exp_cohort is not None or exp_role is not None:
             chosen = next((p for p in active if id(p) not in used_ids and _pending_matches_spec(p, exp_cohort, exp_role)), None)
         if chosen is None and allow_cohort_only_without_role and not str(item.get("Role") or "").strip():
@@ -435,8 +437,8 @@ def _match_pending_spawns_two_pass(
 
 
 def _collect_invoke_cohort_candidates(
-    payload: Dict[str, Any],
-    state: Dict[str, Any],
+    payload: HookPayload,
+    state: GuardState,
     args: Dict[str, Any],
     call_id: str,
     output_text: str,
@@ -446,7 +448,7 @@ def _collect_invoke_cohort_candidates(
     matched_cids = _extract_matched_cids(output_text)
     matched_cids_set = set(matched_cids)
 
-    def _cand_pairs(records: List[Dict[str, Any]]) -> List[Tuple[str, str]]:
+    def _cand_pairs(records: Sequence[Mapping[str, Any]]) -> List[Tuple[str, str]]:
         multi = len(records) > 1
         out: List[Tuple[str, str]] = []
         for idx, p in enumerate(records):
@@ -465,12 +467,12 @@ def _collect_invoke_cohort_candidates(
         return pairs
 
     subagent_results = [
-        (str(meta["cohort"]), str(meta.get("candidate_id") or sub_cid.lower()))
+        (str(coh), str(meta.get("candidate_id") or sub_cid.lower()))
         for sub_cid, meta in (state.get("subagents") or {}).items()
         if isinstance(meta, dict)
         and (sub_cid.lower() in matched_cids_set or (call_id and meta.get("call_id") == call_id))
         and meta.get("mode") == "best_of_n"
-        and meta.get("cohort")
+        and (coh := meta.get("cohort"))
     ]
     if subagent_results:
         return subagent_results
@@ -511,7 +513,7 @@ def _collect_invoke_cohort_candidates(
 
 
 def _apply_cohort_invoke_outcome(
-    state: Dict[str, Any], cb: Dict[str, Any], cohort_candidates: List[Tuple[str, str]], outcome: str, error_summary: str = ""
+    state: GuardState, cb: CircuitBreakerState, cohort_candidates: List[Tuple[str, str]], outcome: str, error_summary: str = ""
 ) -> None:
     """Update cohort succeeded/failed tracking and trip global breaker on 0/N (N>=2) or N<=1 failure."""
     for cohort_id, cand_key in cohort_candidates:
@@ -519,7 +521,7 @@ def _apply_cohort_invoke_outcome(
 
 
 def _propagate_receipt_to_parent_brain(
-    payload: Dict[str, Any],
+    payload: HookPayload,
     dirty: bool,
     verified: bool,
     last_mutated_file: Optional[str] = None,
@@ -585,7 +587,7 @@ def _sig_matches_call_id(sig: Any, call_id: str) -> bool:
     return sig_cid == call_id or sig_cid.startswith(f"{call_id}:")
 
 
-def _pop_failed_invoke_spawns(state: Dict[str, Any], args: Dict[str, Any], call_id: str) -> List[Dict[str, Any]]:
+def _pop_failed_invoke_spawns(state: GuardState, args: Dict[str, Any], call_id: str) -> List[Dict[str, Any]]:
     raw_pending = state.get("pending_spawns")
     pending = raw_pending if isinstance(raw_pending, list) else []
     if call_id and any(isinstance(p, dict) and p.get("call_id") == call_id for p in pending):
@@ -603,7 +605,7 @@ def _pop_failed_invoke_spawns(state: Dict[str, Any], args: Dict[str, Any], call_
     return [dict(p) for p in matched_pops if p.get("mode") == "best_of_n" and p.get("cohort")]
 
 
-def _extract_tool_error(payload: Dict[str, Any], tool_call: Dict[str, Any], tool_name: str, output_text: str) -> str:
+def _extract_tool_error(payload: HookPayload, tool_call: Mapping[str, Any], tool_name: str, output_text: str) -> str:
     error_text = str(payload.get("error") or "").strip()
     if not error_text and tool_name in {"run_command", "run_workflow", "swarm"}:
         exit_code = next(
@@ -619,7 +621,7 @@ def _extract_tool_error(payload: Dict[str, Any], tool_call: Dict[str, Any], tool
     return error_text
 
 
-def _swarm_target_names(swarm_workers: Dict[str, Any], args: Dict[str, Any], call_id: str) -> List[str]:
+def _swarm_target_names(swarm_workers: Mapping[str, SwarmWorkerRecord], args: Dict[str, Any], call_id: str) -> List[str]:
     if call_id:
         return [w for w, meta in swarm_workers.items() if isinstance(meta, dict) and meta.get("call_id") == call_id]
     from guard.subagent_policy import _expand_swarm_worker_names
@@ -627,7 +629,7 @@ def _swarm_target_names(swarm_workers: Dict[str, Any], args: Dict[str, Any], cal
     return [w for w in _expand_swarm_worker_names(args) if w in swarm_workers]
 
 
-def _rollback_swarm_call(state: Dict[str, Any], args: Dict[str, Any], call_id: str) -> None:
+def _rollback_swarm_call(state: GuardState, args: Dict[str, Any], call_id: str) -> None:
     action = str(args.get("action") or "").strip().lower()
     swarm_workers = state.get("swarm_workers")
     if not isinstance(swarm_workers, dict):
@@ -641,11 +643,11 @@ def _rollback_swarm_call(state: Dict[str, Any], args: Dict[str, Any], call_id: s
             if isinstance(prev_worker, dict):
                 restored = dict(prev_worker)
                 restored.pop("_prev_worker", None)
-                swarm_workers[wname] = restored
+                swarm_workers[wname] = cast(SwarmWorkerRecord, restored)
             else:
                 rolled_names.append(wname)
-            if isinstance(removed, dict) and removed.get("council_id") and removed.get("model"):
-                rolled_models.setdefault(str(removed["council_id"]), []).append(str(removed["model"]))
+            if isinstance(removed, dict) and (rem_cid := removed.get("council_id")) and (rem_mod := removed.get("model")):
+                rolled_models.setdefault(str(rem_cid), []).append(str(rem_mod))
         if rolled_names or rolled_models:
             for c_id, c_entry in (state.get("councils") or {}).items():
                 if not isinstance(c_entry, dict):
@@ -674,7 +676,7 @@ def _rollback_swarm_call(state: Dict[str, Any], args: Dict[str, Any], call_id: s
 
 
 def _update_subagents_on_invoke(
-    state: Dict[str, Any], args: Dict[str, Any], call_id: str, output_text: str, failed_status: bool, non_final: bool
+    state: GuardState, args: Dict[str, Any], call_id: str, output_text: str, failed_status: bool, non_final: bool
 ) -> None:
     matched_cids = set(_extract_matched_cids(output_text))
     for sub_cid, sub_meta in (state.get("subagents") or {}).items():
@@ -704,7 +706,7 @@ def _update_subagents_on_invoke(
         state["pending_spawns"] = updated_pending
 
 
-def _record_cb_failure(cb: Dict[str, Any], tool_name: str, call_id: str, error_text: str) -> None:
+def _record_cb_failure(cb: CircuitBreakerState, tool_name: str, call_id: str, error_text: str) -> None:
     seen_failures: List[str] = cb.setdefault("seen_failures", [])
     dedup_id = f"{tool_name}:{call_id}:{error_text}"
     if call_id and dedup_id in seen_failures:
@@ -717,7 +719,7 @@ def _record_cb_failure(cb: Dict[str, Any], tool_name: str, call_id: str, error_t
         cb["tripped"] = True
 
 
-def _has_unsafe_test_cwd(cmd: str, cmd_cwd: str, payload: Dict[str, Any], *, parsed: Optional[Any] = None) -> bool:
+def _has_unsafe_test_cwd(cmd: str, cmd_cwd: str, payload: HookPayload, *, parsed: Optional[Any] = None) -> bool:
     """Return True if cmd_cwd or any cd target in cmd enters /tmp, staging, or guard plugin dirs."""
     from guard.path_guards import _is_guard_plugin_cwd, _is_staging_or_tmp_path, _resolve_cmd_target
     from guard.shell_tokens import _advance_effective_cwd, parse_shell_command
@@ -735,11 +737,12 @@ def _has_unsafe_test_cwd(cmd: str, cmd_cwd: str, payload: Dict[str, Any], *, par
 
 
 def _claim_spawned_cids_from_output(
-    payload: Dict[str, Any], state: Dict[str, Any], output_text: str, call_id: str
+    payload: HookPayload, state: GuardState, output_text: str, call_id: str
 ) -> None:
     """Bind conversationIds returned in invoke_subagent output to matching pending spawns."""
     subagents = state.setdefault("subagents", {})
-    pending = state.get("pending_spawns") if isinstance(state.get("pending_spawns"), list) else []
+    raw_pending = state.get("pending_spawns")
+    pending = raw_pending if isinstance(raw_pending, list) else []
     parent_cid = str(payload.get("conversationId") or "").strip().lower()
     for raw_cid in re.findall(r'"conversationId"\s*:\s*"([0-9a-f-]{36})"', output_text, re.I):
         cid_l = raw_cid.lower()
@@ -755,7 +758,7 @@ def _claim_spawned_cids_from_output(
 
 
 def _handle_post_tool_error(
-    payload: Dict[str, Any], state: Dict[str, Any], cb: Dict[str, Any], receipt: Dict[str, Any],
+    payload: HookPayload, state: GuardState, cb: CircuitBreakerState, receipt: TestReceipt,
     tool_name: str, args: Dict[str, Any], call_id: str, cmd: str, output_text: str, error_text: str,
     is_verification_cmd: bool, caller_mode: Optional[str], failed_cohort_entries: List[Dict[str, Any]],
     deferred_propagations: List[Dict[str, Any]],
@@ -779,7 +782,7 @@ def _handle_post_tool_error(
 
 
 def _invoked_subagent_qualifies_for_receipt(
-    state: Dict[str, Any], args: Dict[str, Any], call_id: str, output_text: str, receipt: Dict[str, Any]
+    state: GuardState, args: Dict[str, Any], call_id: str, output_text: str, receipt: TestReceipt
 ) -> bool:
     """Return True if a completed non-cohort invoke_subagent call qualifies to satisfy a dirty receipt."""
     if VERDICT_FAIL_RE.search(output_text or ""):
@@ -796,21 +799,21 @@ def _invoked_subagent_qualifies_for_receipt(
     else:
         entries, expected_specs = _extract_expected_cohort_specs(args)
         pend_metas = _match_pending_spawns_two_pass(pending_all, entries, expected_specs, allow_type_fallback=True)
-    cand_pairs: List[Tuple[str, Optional[Dict[str, Any]], str, str]] = []
+    cand_pairs: List[Tuple[str, Optional[Mapping[str, Any]], str, str]] = []
     for idx, item in enumerate(_invoke_entries(args)):
         it = item if isinstance(item, dict) else {}
         meta = sub_metas[idx] if idx < len(sub_metas) else (pend_metas[idx] if idx < len(pend_metas) else None)
         t = str(it.get("TypeName") or (meta or {}).get("type_name") or (meta or {}).get("type") or "").strip().lower()
         cand_pairs.append((t, meta, str(it.get("Prompt") or ""), str(it.get("Model") or "").strip()))
     has_verdict_pass = bool(VERDICT_PASS_RE.search(output_text or ""))
-    for t, meta, prompt_text, raw_model in cand_pairs:
+    for t, cand_meta, prompt_text, raw_model in cand_pairs:
         if t in HIGH_REASONING_READONLY_TYPES:
             continue
         eff_tier = ""
-        if not (isinstance(meta, dict) and meta.get("model_tier")) and raw_model:
+        if not (isinstance(cand_meta, dict) and cand_meta.get("model_tier")) and raw_model:
             from guard.model_tiers import infer_subagent_tier
             eff_tier = infer_subagent_tier(raw_model, t)
-        if is_verification_subagent(t, meta, prompt=prompt_text, model_tier=eff_tier, current_mutation_epoch=cur_epoch):
+        if is_verification_subagent(t, cand_meta, prompt=prompt_text, model_tier=eff_tier, current_mutation_epoch=cur_epoch):
             if t in RESEARCH_VERIFICATION_CANDIDATE_TYPES and not has_verdict_pass:
                 continue
             return True
@@ -818,7 +821,7 @@ def _invoked_subagent_qualifies_for_receipt(
 
 
 def _handle_post_tool_success(
-    payload: Dict[str, Any], state: Dict[str, Any], cb: Dict[str, Any], receipt: Dict[str, Any],
+    payload: HookPayload, state: GuardState, cb: CircuitBreakerState, receipt: TestReceipt,
     tool_name: str, args: Dict[str, Any], call_id: str, cmd: str, cmd_parsed: Any, output_text: str,
     is_verification_cmd: bool, caller_mode: Optional[str], swarm_action: str,
     deferred_propagations: List[Dict[str, Any]],
@@ -874,7 +877,7 @@ def _handle_post_tool_success(
             })
 
 
-def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
+def handle_post_tool(payload: HookPayload) -> HookResponse:
     _preclaim_subagent_meta(payload)
     deferred_propagations: List[Dict[str, Any]] = []
     with state_transaction(payload):
@@ -882,8 +885,10 @@ def handle_post_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
             return {}
         raw_tc = payload.get("toolCall")
         tool_call = raw_tc if isinstance(raw_tc, dict) else {}
-        tool_name = tool_call.get("name") if isinstance(tool_call.get("name"), str) else ""
-        args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+        raw_tc_name = tool_call.get("name")
+        tool_name = raw_tc_name if isinstance(raw_tc_name, str) else ""
+        raw_tc_args = tool_call.get("args")
+        args: Dict[str, Any] = raw_tc_args if isinstance(raw_tc_args, dict) else {}
         call_id = _extract_call_id(payload)
 
         if tool_name == "exit_plan_mode" and payload.get("error"):
@@ -1018,10 +1023,10 @@ def _extract_last_model_response(payload_or_path: Any) -> Optional[str]:
     return None
 
 
-def _get_workspace_git_diff(payload: Dict[str, Any]) -> str:
+def _get_workspace_git_diff(payload: HookPayload) -> str:
     """Return unified git diff from payload or by running git diff HEAD in workspace."""
-    if payload.get("gitDiff"):
-        return str(payload["gitDiff"])
+    if gd := payload.get("gitDiff"):
+        return str(gd)
     import subprocess
 
     for diff_cmd in (["git", "diff", "HEAD", "-U0"], ["git", "diff", "-U0"]):
@@ -1035,8 +1040,8 @@ def _get_workspace_git_diff(payload: Dict[str, Any]) -> str:
 
 
 def _resolve_subagent_stop_cohort(
-    payload: Dict[str, Any],
-    state: Dict[str, Any],
+    payload: HookPayload,
+    state: GuardState,
     cid: str,
     cb_tripped: bool,
     force_failed: bool,
@@ -1048,7 +1053,8 @@ def _resolve_subagent_stop_cohort(
     if not force_failed and not cb_tripped and report_status in {"CHECKPOINT", "NEEDS_REPLAN"}:
         return True, None
     sub_meta = _current_subagent_meta(payload, state)
-    if sub_meta.get("mode") != "best_of_n" or not sub_meta.get("cohort"):
+    coh = sub_meta.get("cohort")
+    if sub_meta.get("mode") != "best_of_n" or not coh:
         return False, None
     if force_failed or report_status in {"FAILED", "BLOCKED"} or (cb_tripped and report_status != "COMPLETED"):
         outcome = "failed"
@@ -1062,11 +1068,11 @@ def _resolve_subagent_stop_cohort(
         outcome, err_summary = "succeeded", ""
     sub_reg = (state.get("subagents") or {}).get(cid)
     cand_key = str(sub_meta.get("candidate_id") or (sub_reg.get("candidate_id") if isinstance(sub_reg, dict) else None) or cid)
-    return False, (cand_key, str(sub_meta["cohort"]), outcome, err_summary)
+    return False, (cand_key, str(coh), outcome, err_summary)
 
 
 def _apply_local_subagent_stop_update(
-    payload: Dict[str, Any], state: Dict[str, Any], cb_tripped: bool = False, *, force_failed: bool = False, abnormal_reason: str = ""
+    payload: HookPayload, state: GuardState, cb_tripped: bool = False, *, force_failed: bool = False, abnormal_reason: str = ""
 ) -> Tuple[Optional[str], bool]:
     cid = str(payload.get("conversationId") or "").strip().lower()
     if not cid:
@@ -1090,8 +1096,8 @@ def _apply_local_subagent_stop_update(
 
 
 def _finalize_subagent_stop_sync(
-    payload: Dict[str, Any],
-    state: Dict[str, Any],
+    payload: HookPayload,
+    state: GuardState,
     cb_tripped: bool = False,
     *,
     force_failed: bool = False,
@@ -1119,7 +1125,7 @@ def _finalize_subagent_stop_sync(
         )
 
 
-def _record_stop_reminder(state: Dict[str, Any], payload: Dict[str, Any], prefix: str = "", *, cap_key: Optional[str] = None) -> bool:
+def _record_stop_reminder(state: GuardState, payload: HookPayload, prefix: str = "", *, cap_key: Optional[str] = None) -> bool:
     cid, exec_num = payload.get("conversationId", ""), payload.get("executionNum", 0)
     exec_key = f"{prefix}:{cid}:{exec_num}" if prefix else f"{cid}:{exec_num}"
     reminded = state.setdefault("stop_reminded_executions", [])
@@ -1145,7 +1151,7 @@ def _record_stop_reminder(state: Dict[str, Any], payload: Dict[str, Any], prefix
     return True
 
 
-def _has_active_subagents(state: Dict[str, Any]) -> bool:
+def _has_active_subagents(state: GuardState) -> bool:
     return (
         any(isinstance(p, dict) and p.get("status", "active") == "active" for p in (state.get("pending_spawns") or []))
         or any(isinstance(s, dict) and s.get("status") == "active" for s in (state.get("subagents") or {}).values())
@@ -1153,10 +1159,10 @@ def _has_active_subagents(state: Dict[str, Any]) -> bool:
     )
 
 
-def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
+def handle_stop(payload: HookPayload) -> HookResponse:
     _preclaim_subagent_meta(payload)
     deferred_stop_params: Optional[Dict[str, Any]] = None
-    state_snapshot: Dict[str, Any] = {}
+    state_snapshot: GuardState = {}
 
     with state_transaction(payload):
         if (state := _load_active_session_state(payload)) is None:
@@ -1167,7 +1173,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
             if _is_known_subagent(payload, state) and str(payload.get("conversationId") or "").strip():
                 _apply_local_subagent_stop_update(payload, state, cb_tripped=True, force_failed=True, abnormal_reason=termination_reason)
                 deferred_stop_params = {"cb_tripped": True, "force_failed": True, "abnormal_reason": termination_reason}
-                state_snapshot = dict(state)
+                state_snapshot = state.copy()
             if deferred_stop_params is None:
                 return {"decision": "allow"}
         elif not payload.get("fullyIdle", True):
@@ -1211,7 +1217,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
             if _get_circuit_breaker(state, payload).get("tripped"):
                 if is_subagent:
                     if not _apply_local_subagent_stop_update(payload, state, cb_tripped=True)[1]:
-                        state_saved, deferred_stop_params, state_snapshot = True, {"cb_tripped": True}, dict(state)
+                        state_saved, deferred_stop_params, state_snapshot = True, {"cb_tripped": True}, state.copy()
                 else:
                     if synced_transcript:
                         _save_state(payload, state)
@@ -1254,7 +1260,7 @@ def handle_stop(payload: Dict[str, Any]) -> Dict[str, Any]:
                             "cb_tripped": False,
                             "propagate_research_meta": ((sub_type, dict(sub_meta)) if research_verdict_passed else None),
                         }
-                        state_snapshot = dict(state)
+                        state_snapshot = state.copy()
                 elif payload.get("fullyIdle") is True and state.get("plan_execute_phase") and not _has_active_subagents(state):
                     state["plan_execute_turn_finished"] = True
                     _save_state(payload, state)

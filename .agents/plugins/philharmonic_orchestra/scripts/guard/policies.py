@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import os, re
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from guard.types import CircuitBreakerState, GuardState, HookPayload, HookResponse, SubagentRecord, TestReceipt
 
 from guard.constants import DIR_LIST_TOOLS, MAX_REPLAN_ATTEMPTS, MUTATION_TOOLS, PROJECT_ROOT, REPLAN_HEADER_RE, SEARCH_TOOLS
 from guard.identity import (
@@ -25,18 +27,18 @@ _AGENTS_STATE_REF_RE = re.compile(r"(?:^|[\s'\"/(=])\.agents(?:/+(?:\.state|\*|\
 _PLUGIN_MARKERS = ("hooks.json", "philharmonic_orchestra", ".agents/plugins", ".agents/hooks.json")
 
 
-def _exact_impl_plugin_file_allowed(guard_target: str, payload: Dict[str, Any], state: Dict[str, Any]) -> bool:
+def _exact_impl_plugin_file_allowed(guard_target: str, payload: HookPayload, state: GuardState) -> bool:
     """Return True if an implementer subagent has an exact non-glob ALLOWED_FILES entry for guard_target."""
     from guard.path_guards import _get_subagent_allowed_files, _matches_exact_non_glob_allowed_file
 
     if _is_root_orchestrator(payload, state) or (_get_subagent_type(payload, state) or "").strip().lower() != "implementer":
         return False
     impl_allowed = _get_subagent_allowed_files(payload, state)
-    return bool(impl_allowed) and _matches_exact_non_glob_allowed_file(guard_target, "", impl_allowed, payload.get("workspacePaths"), allow_dir=False)
+    return bool(impl_allowed and _matches_exact_non_glob_allowed_file(guard_target, "", impl_allowed, payload.get("workspacePaths"), allow_dir=False))
 
 
 def _exact_impl_plugin_cache_rm_allowed(
-    cmd: str, parsed: Any, cwd: str, wts: List[str], has_unv: bool, payload: Dict[str, Any], state: Dict[str, Any],
+    cmd: str, parsed: Any, cwd: str, wts: List[str], has_unv: bool, payload: HookPayload, state: GuardState,
 ) -> bool:
     """Return True iff an implementer runs pure `rm` on exact-ALLOWED_FILES plugin cache dirs."""
     from guard.path_guards import _get_subagent_allowed_files, _is_safe_plugin_cache_rm_target, _matches_exact_non_glob_allowed_file
@@ -59,7 +61,7 @@ def _exact_impl_plugin_cache_rm_allowed(
 
 
 def _is_root_safe_git_stage_commit_chain(
-    cmd: str, cleaned: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], *, parsed: Optional[Any] = None
+    cmd: str, cleaned: str, sub_cmds: List[str], cwd: str, payload: HookPayload, *, parsed: Optional[Any] = None
 ) -> bool:
     """Return True if cmd is a clean git add/commit/inspection chain on Root with no state or shell escapes."""
     from guard.path_guards import _is_guard_plugin_cwd, _is_staging_or_tmp_path
@@ -117,7 +119,7 @@ def _shell_cmd_references_state_dir(
 
 
 def _shell_state_dir_write_violation(
-    cmd: str, cmd_norm: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any],
+    cmd: str, cmd_norm: str, sub_cmds: List[str], cwd: str, payload: HookPayload, state: GuardState,
     wts: List[str], has_unverifiable: bool, mentions_state: bool, mut_subs: Optional[List[Any]], p: Any,
     sentinel: str, fb_state_dir: Path, agents_dir: Path, res_art: Optional[Path], brain_root: Optional[Path],
 ) -> bool:
@@ -145,9 +147,9 @@ def _shell_state_dir_write_violation(
 
 
 def _shell_plugin_or_sentinel_violation(
-    cmd: str, cmd_norm: str, sub_cmds: List[str], iter_subs: Any, same_subs: bool, cwd: str, payload: Dict[str, Any],
+    cmd: str, cmd_norm: str, sub_cmds: List[str], iter_subs: Any, same_subs: bool, cwd: str, payload: HookPayload,
     wts: List[str], has_unverifiable: bool, p: Any, plugin_wt: bool, sentinel: str,
-    mentions_state: bool, refs_state_dir: bool, state: Optional[Dict[str, Any]] = None,
+    mentions_state: bool, refs_state_dir: bool, state: Optional[GuardState] = None,
 ) -> Optional[str]:
     """Classify remaining plugin-target or guard-sentinel violations as 'plugin', 'git_ancestor', 'state', or None."""
     from guard.path_guards import _is_guard_plugin_target, _is_guard_state_target, _target_is_ancestor_of_protected_guard
@@ -183,7 +185,7 @@ def _shell_plugin_or_sentinel_violation(
 
 
 def _shell_guard_or_state_violation(
-    cmd: str, sub_cmds: List[str], cwd: str, payload: Dict[str, Any], state: Dict[str, Any], wts: List[str], has_unverifiable: bool,
+    cmd: str, sub_cmds: List[str], cwd: str, payload: HookPayload, state: GuardState, wts: List[str], has_unverifiable: bool,
     *, parsed: Optional[Any] = None,
 ) -> Optional[str]:
     """Pre-breaker guard-state & plugin self-protection check returning 'plugin', 'state', 'syntax', 'git_ancestor', or None."""
@@ -239,7 +241,7 @@ def _shell_guard_or_state_violation(
     )
 
 
-def _cb_denial(cb: Dict[str, Any], with_replan_hint: bool = False) -> Dict[str, Any]:
+def _cb_denial(cb: CircuitBreakerState, with_replan_hint: bool = False) -> HookResponse:
     base = (
         f"[ORCHESTRATOR GUARD] 2-turn circuit breaker tripped after {cb.get('failure_streak', 2)} consecutive failures "
         f"(last error: {cb.get('last_error', 'command/subagent failed')}). Stop retrying, write failure details to the scratch log if needed, and report STATUS: BLOCKED"
@@ -247,7 +249,7 @@ def _cb_denial(cb: Dict[str, Any], with_replan_hint: bool = False) -> Dict[str, 
     return {"decision": "deny", "reason": base + (", or include 'REPLAN: <revised plan rationale>' to use the 1-shot re-plan budget." if with_replan_hint else ".")}
 
 
-def _readonly_denial(payload: Dict[str, Any], state: Dict[str, Any], *, is_scratch: bool, shell: bool) -> Dict[str, Any]:
+def _readonly_denial(payload: HookPayload, state: GuardState, *, is_scratch: bool, shell: bool) -> HookResponse:
     sub_type = _get_subagent_type(payload, state) or ("research" if is_scratch else "readonly")
     if is_scratch:
         role_word = "Council" if sub_type == "council" else "Research"
@@ -262,8 +264,8 @@ def _readonly_denial(payload: Dict[str, Any], state: Dict[str, Any], *, is_scrat
 
 
 def _record_dirty_receipt(
-    state: Dict[str, Any], payload: Dict[str, Any], deferred_actions: List[Callable[[], None]],
-    last_file: Optional[str], get_receipt: Callable[..., Dict[str, Any]], get_meta: Callable[..., Dict[str, Any]], prop_fn: Callable[..., None],
+    state: GuardState, payload: HookPayload, deferred_actions: List[Callable[[], None]],
+    last_file: Optional[str], get_receipt: Callable[..., TestReceipt], get_meta: Callable[..., SubagentRecord], prop_fn: Callable[..., None],
     *, code_dirty: bool = True,
 ) -> None:
     is_root = _is_root_orchestrator(payload, state)
@@ -279,12 +281,14 @@ def _record_dirty_receipt(
     _save_state(payload, state)
     if not is_root and sub_mode != "best_of_n":
         lf = receipt.get("last_mutated_file")
-        deferred_actions.append(lambda lf=lf, cd=code_dirty: prop_fn(payload, dirty=True, verified=False, last_mutated_file=lf, code_dirty=cd))
+        def _prop() -> None:
+            prop_fn(payload, dirty=True, verified=False, last_mutated_file=lf, code_dirty=code_dirty)
+        deferred_actions.append(_prop)
 
 
 def _handle_plan_mode_tool(
-    tool_name: str, args: Dict[str, Any], payload: Dict[str, Any], state: Dict[str, Any]
-) -> Dict[str, Any]:
+    tool_name: str, args: Dict[str, Any], payload: HookPayload, state: GuardState
+) -> HookResponse:
     """Update root plan-execute state on enter_plan_mode / exit_plan_mode."""
     if tool_name == "exit_plan_mode":
         from guard.path_guards import _parse_allowed_files_header
@@ -321,9 +325,9 @@ def _handle_plan_mode_tool(
 
 
 def _check_tripped_circuit_breaker(
-    tool_name: str, args: Dict[str, Any], payload: Dict[str, Any], state: Dict[str, Any],
-    cb: Dict[str, Any], guard_cmd: str, guard_parsed: Any,
-) -> tuple[Optional[Dict[str, Any]], bool]:
+    tool_name: str, args: Dict[str, Any], payload: HookPayload, state: GuardState,
+    cb: CircuitBreakerState, guard_cmd: str, guard_parsed: Any,
+) -> Tuple[Optional[HookResponse], bool]:
     """Check tripped circuit breaker; return (denial_or_None, pending_replan_commit)."""
     if tool_name in MUTATION_TOOLS:
         from guard.path_guards import _extract_target_path, _is_artifact_path
@@ -358,7 +362,7 @@ def _check_tripped_circuit_breaker(
     return _cb_denial(cb, with_replan_hint=replan_count < MAX_REPLAN_ATTEMPTS), False
 
 
-def _stays_in_workspace_with_venv(cmd: str, cwd: str, roots: List[Path], payload: Dict[str, Any], cmd_parsed: Any) -> bool:
+def _stays_in_workspace_with_venv(cmd: str, cwd: str, roots: List[Path], payload: HookPayload, cmd_parsed: Any) -> bool:
     """Check _command_stays_in_workspace while permitting verified workspace venv runner symlinks."""
     if _command_stays_in_workspace(cmd, cwd, roots, parsed=cmd_parsed):
         return True
@@ -376,10 +380,10 @@ def _stays_in_workspace_with_venv(cmd: str, cwd: str, roots: List[Path], payload
 
 
 def _handle_pre_tool_run_command(
-    payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str, Any], roots: List[Path],
+    payload: HookPayload, args: Dict[str, Any], state: GuardState, roots: List[Path],
     deferred_actions: List[Callable[[], None]], guard_cmd: str, guard_cwd: str, guard_parsed: Any,
     guard_sub_cmds: List[str], guard_wts: List[str], guard_has_unv: bool,
-) -> Dict[str, Any]:
+) -> HookResponse:
     """Validate subagent/workspace allowlists, direct budget, and dirty receipt for run_command."""
     from guard.path_guards import (
         _get_subagent_allowed_files, _is_artifact_path, _is_non_code_cleanup_target,
@@ -391,7 +395,8 @@ def _handle_pre_tool_run_command(
     from guard.subagent_policy import _check_and_record_direct_budget
 
     cwd = guard_cwd
-    cmd = args.get("CommandLine") if isinstance(args.get("CommandLine"), str) else ""
+    raw_cmd_arg = args.get("CommandLine")
+    cmd = raw_cmd_arg if isinstance(raw_cmd_arg, str) else ""
     cmd_parsed = guard_parsed if (guard_parsed is not None and cmd.strip() == guard_cmd) else parse_shell_command(cmd)
     sub_cmds = guard_sub_cmds if cmd.strip() == guard_cmd else [s.raw for s in cmd_parsed.subcmds]
     if _is_strict_readonly_subagent(payload, state) and cmd.strip() and not _is_readonly_subagent_allowlisted_command(cmd, sub_cmds, cwd, payload, state, allow_scratch_writes=False, parsed=cmd_parsed):
@@ -427,9 +432,9 @@ def _handle_pre_tool_run_command(
 
 
 def _handle_pre_tool_file_or_other(
-    tool_name: str, args: Dict[str, Any], payload: Dict[str, Any], state: Dict[str, Any],
+    tool_name: str, args: Dict[str, Any], payload: HookPayload, state: GuardState,
     roots: List[Path], deferred_actions: List[Callable[[], None]],
-) -> Dict[str, Any]:
+) -> HookResponse:
     """Validate file-mutation policies, workspace boundaries, direct budget, and dirty receipts."""
     if tool_name in MUTATION_TOOLS:
         from guard.path_guards import (
@@ -473,10 +478,10 @@ def _handle_pre_tool_file_or_other(
     return {"decision": "allow"}
 
 
-def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
+def handle_pre_tool(payload: HookPayload) -> HookResponse:
     _preclaim_subagent_meta(payload)
     deferred_actions: List[Callable[[], None]] = []
-    result: Dict[str, Any] = {"decision": "allow"}
+    result: HookResponse = {"decision": "allow"}
 
     with state_transaction(payload):
         if (state := _load_active_session_state(payload)) is None:
@@ -487,12 +492,15 @@ def handle_pre_tool(payload: Dict[str, Any]) -> Dict[str, Any]:
         raw_tc = payload.get("toolCall")
         tool_call = raw_tc if isinstance(raw_tc, dict) else {}
         tool_name = str(tool_call.get("name") or "")
-        args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+        raw_args = tool_call.get("args")
+        args: Dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
 
         if tool_name in {"exit_plan_mode", "enter_plan_mode"} and _is_root_orchestrator(payload, state):
             return _handle_plan_mode_tool(tool_name, args, payload, state)
 
-        guard_cmd, guard_sub_cmds, guard_cwd, guard_wts, guard_has_unv, guard_parsed = "", [], str(PROJECT_ROOT), [], False, None
+        guard_cmd, guard_cwd, guard_has_unv, guard_parsed = "", str(PROJECT_ROOT), False, None
+        guard_sub_cmds: List[str] = []
+        guard_wts: List[str] = []
         if tool_name in MUTATION_TOOLS:
             from guard.path_guards import _extract_target_path, _is_guard_plugin_target, _is_guard_state_target
             gt = _extract_target_path(tool_name, args)

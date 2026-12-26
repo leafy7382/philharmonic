@@ -1,0 +1,8 @@
+{
+  "include": [
+    "orchestrator_guard.py",
+    "guard"
+  ],
+  "pythonVersion": "3.8",
+  "typeCheckingMode": "standard"
+}

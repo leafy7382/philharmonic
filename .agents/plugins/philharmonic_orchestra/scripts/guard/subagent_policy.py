@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json, os, re, time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Set, Tuple, cast
 
 from guard.constants import (
     COHORT_HEADER_RE, COUNCIL_ID_HEADER_RE, COUNCIL_ROLE_HEADER_RE,
@@ -29,6 +29,7 @@ from guard.identity import (
     _is_scratch_only_subagent, _is_strict_readonly_subagent, _is_within_allowed_roots,
     _read_sibling_snapshot, _resolved_workspace_paths, _subagent_meta_for_caller, _sync_subagents_from_transcript,
 )
+from guard.types import GuardState, HookPayload, HookResponse, ImplementerOverlap, SubagentRecord, SwarmWorkerRecord
 from guard.path_guards import (
     _extract_target_path, _find_allowed_files_overlap, _get_subagent_allowed_files,
     _is_artifact_or_worktree_path, _is_artifact_path, _is_guard_plugin_cwd, _is_guard_plugin_target,
@@ -37,11 +38,11 @@ from guard.path_guards import (
 from guard.state_store import _current_invocation_key, _has_other_locked_path, _load_state, _save_state, state_transaction
 
 
-def _deny(reason: str) -> Dict[str, Any]:
+def _deny(reason: str) -> HookResponse:
     return {"decision": "deny", "reason": reason}
 
 
-def _entry_deny(reason: str) -> Tuple[Dict[str, Any], None, None]:
+def _entry_deny(reason: str) -> Tuple[HookResponse, None, None]:
     return _deny(reason), None, None
 
 
@@ -195,7 +196,7 @@ def _match_blind_judge_patterns(text: str) -> Optional[str]:
     return None
 
 
-def _detect_blind_judge_leak(text: str, payload: Optional[Dict[str, Any]] = None) -> Optional[str]:
+def _detect_blind_judge_leak(text: str, payload: Optional[HookPayload] = None) -> Optional[str]:
     """Return the matched attribution string if text or referenced scratch docs leak model identity to a judge, else None."""
     if not text:
         return None
@@ -234,7 +235,7 @@ def _expand_swarm_worker_names(args: Dict[str, Any]) -> List[str]:
 
 
 def _record_council_member(
-    state: Dict[str, Any], council_id: str, member_name: str,
+    state: GuardState, council_id: str, member_name: str,
     council_role: Optional[str], model: str, is_judge_type: bool = False,
 ) -> None:
     """Record a proposer/judge member and model in state['councils'][council_id]."""
@@ -264,7 +265,7 @@ def _compute_prompt_hash(prompt_text: str) -> str:
     return hashlib.sha256(str(prompt_text or "").encode("utf-8", errors="surrogatepass")).hexdigest()[:12]
 
 
-def _is_sibling_subagent_finished(payload: Dict[str, Any], cid: str) -> bool:
+def _is_sibling_subagent_finished(payload: HookPayload, cid: str) -> bool:
     """Return True iff sibling brain state or final transcript record shows cid finished."""
     _, brain_dir = _brain_dir_from_artifact(payload.get("artifactDirectoryPath"))
     if brain_dir is None or not cid:
@@ -307,12 +308,12 @@ def _is_expired(spawned_at: Any, ttl: float, now: float) -> bool:
 
 
 def _iter_active_subagents(
-    state: Dict[str, Any], batch_entries: Optional[List[Dict[str, Any]]] = None,
+    state: GuardState, batch_entries: Optional[List[SubagentRecord]] = None,
     exclude_cid: Optional[str] = None, exclude_call_sigs: Optional[Set[str]] = None,
-    payload: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, Any]]:
+    payload: Optional[HookPayload] = None,
+) -> List[SubagentRecord]:
     """Collect active worker records from batch_entries, non-expired pending_spawns, and active subagents."""
-    active: List[Dict[str, Any]] = [e for e in (batch_entries or []) if isinstance(e, dict)]
+    active: List[SubagentRecord] = [e for e in (batch_entries or []) if isinstance(e, dict)]
     now = time.time()
     for pending in (state.get("pending_spawns") or []):
         if not isinstance(pending, dict) or (exclude_call_sigs and pending.get("call_sig") in exclude_call_sigs) or pending.get("status", "active") != "active":
@@ -333,7 +334,7 @@ def _iter_active_subagents(
     return active
 
 
-def _handle_define_subagent(args: Dict[str, Any]) -> Dict[str, Any]:
+def _handle_define_subagent(args: Dict[str, Any]) -> HookResponse:
     overwrite: Dict[str, Any] = {}
     sub_name = str(args.get("Name") or args.get("name") or "").strip().lower()
     flag_rules = (
@@ -400,18 +401,18 @@ def _validate_spec_file_header(prompt_text: str, type_name: str, workspace_paths
 
 
 def _iter_active_swarm_workers(
-    state: Optional[Dict[str, Any]],
+    state: Optional[GuardState],
     inv_key: str,
     *,
     exclude_names: Optional[Set[str]] = None,
     exclude_call_id: str = "",
-) -> List[Dict[str, Any]]:
+) -> List[SwarmWorkerRecord]:
     """Return active swarm worker records within the current invocation and TTL, excluding self/same-call entries."""
     workers = state.get("swarm_workers") if isinstance(state, dict) else None
     if not isinstance(workers, dict):
         return []
     now = time.time()
-    out: List[Dict[str, Any]] = []
+    out: List[SwarmWorkerRecord] = []
     for wname, meta in workers.items():
         if not isinstance(meta, dict) or meta.get("status") != "active":
             continue
@@ -428,24 +429,24 @@ def _iter_active_swarm_workers(
 
 
 def _swarm_implementer_conflict_adapters(
-    state: Optional[Dict[str, Any]],
+    state: Optional[GuardState],
     inv_key: str,
     *,
     exclude_names: Optional[Set[str]] = None,
     exclude_call_id: str = "",
-) -> List[Dict[str, Any]]:
+) -> List[SubagentRecord]:
     """Build transient implementer-shaped conflict adapters for active inherit swarm workers declaring ALLOWED_FILES."""
     return [
         {
             "type_name": "implementer",
-            "allowed_files": meta["allowed_files"],
+            "allowed_files": af,
             "workspace": "inherit",
             "_swarm_name": str(meta.get("name") or ""),
         }
         for meta in _iter_active_swarm_workers(
             state, inv_key, exclude_names=exclude_names, exclude_call_id=exclude_call_id
         )
-        if meta.get("allowed_files") and str(meta.get("workspace") or "inherit").strip().lower() == "inherit"
+        if (af := meta.get("allowed_files")) and str(meta.get("workspace") or "inherit").strip().lower() == "inherit"
     ]
 
 
@@ -453,7 +454,7 @@ def _resolve_subagent_target_model(
     norm_type: str, raw_model: str, role_label: str, prompt_text: str,
     mode: Optional[str], parsed_mode: Optional[str],
     *, root_model_name: str = "",
-) -> Tuple[Optional[Dict[str, Any]], str, str]:
+) -> Tuple[Optional[HookResponse], str, str]:
     """Resolve and validate capability tier and wire model for a subagent entry."""
     tier_map, alias_map, inherit_policy = get_model_runtime_config()
     default_tier = DEFAULT_TIER_BY_TYPE.get(norm_type, "standard")
@@ -487,9 +488,9 @@ def _resolve_subagent_target_model(
 
 
 def _find_implementer_overlap(
-    allowed_files: List[str], workspace_mode: str, active_workers: List[Dict[str, Any]],
-) -> Optional[Tuple[Tuple[str, str], str]]:
-    """Return ((ours, theirs), swarm_hint) for the first overlapping shared-workspace implementer, or None."""
+    allowed_files: List[str], workspace_mode: str, active_workers: List[SubagentRecord],
+) -> Optional[ImplementerOverlap]:
+    """Return ImplementerOverlap for the first overlapping shared-workspace implementer, or None."""
     norm_ws = workspace_mode.strip().lower()
     for other in active_workers:
         if str(other.get("type_name") or other.get("type") or "").strip().lower() != "implementer":
@@ -500,18 +501,18 @@ def _find_implementer_overlap(
             continue
         if (overlap := _find_allowed_files_overlap(allowed_files, other_allowed)) is not None:
             swarm_hint = (
-                f" Call swarm(action='kill', name='{other['_swarm_name']}') to release it."
-                if other.get("_swarm_name")
+                f" Call swarm(action='kill', name='{sn}') to release it."
+                if (sn := other.get("_swarm_name"))
                 else ""
             )
-            return overlap, swarm_hint
+            return ImplementerOverlap(ours=overlap[0], theirs=overlap[1], swarm_hint=swarm_hint)
     return None
 
 
 def _check_concurrent_worker_conflicts(
     norm_type: str, role_label: str, normalized_lens: Optional[str], allowed_files: Optional[List[str]],
-    workspace_mode: str, active_workers: List[Dict[str, Any]],
-) -> Optional[Dict[str, Any]]:
+    workspace_mode: str, active_workers: List[SubagentRecord],
+) -> Optional[HookResponse]:
     """Enforce distinct reviewer lenses and disjoint ALLOWED_FILES across shared-workspace implementers."""
     if norm_type == "reviewer" and normalized_lens:
         for other in active_workers:
@@ -523,22 +524,21 @@ def _check_concurrent_worker_conflicts(
                     )
     if norm_type == "implementer" and allowed_files:
         if (conflict := _find_implementer_overlap(allowed_files, workspace_mode, active_workers)) is not None:
-            overlap, swarm_hint = conflict
             return _deny(
                 f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES between concurrent implementers sharing 'inherit' "
-                f"workspace ('{overlap[0]}' vs '{overlap[1]}'). Assign disjoint ALLOWED_FILES or isolate lanes in 'branch'/'share' workspaces.{swarm_hint}"
+                f"workspace ('{conflict.ours}' vs '{conflict.theirs}'). Assign disjoint ALLOWED_FILES or isolate lanes in 'branch'/'share' workspaces.{conflict.swarm_hint}"
             )
     return None
 
 
 def _validate_and_prepare_subagent_entry(
     entry: Dict[str, Any],
-    state: Optional[Dict[str, Any]] = None,
-    batch_entries: Optional[List[Dict[str, Any]]] = None,
+    state: Optional[GuardState] = None,
+    batch_entries: Optional[List[SubagentRecord]] = None,
     exclude_call_sigs: Optional[Set[str]] = None,
     inv_key: str = "0",
-    payload: Optional[Dict[str, Any]] = None,
-) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]], Optional[str]]:
+    payload: Optional[HookPayload] = None,
+) -> Tuple[Optional[HookResponse], Optional[SubagentRecord], Optional[str]]:
     """Validate a single subagent spec and return (denial, spawn_record, target_model)."""
     type_name = str(entry.get("TypeName") or "").strip()
     norm_type = type_name.lower()
@@ -626,7 +626,7 @@ def _validate_and_prepare_subagent_entry(
             return _entry_deny(f"[ORCHESTRATOR GUARD] Reviewer '{role_label}' requires a non-empty 'REVIEW_LENS: <lens>' header (e.g., 'REVIEW_LENS: security').")
 
     active_workers = (
-        _iter_active_subagents(state, batch_entries=batch_entries, exclude_call_sigs=exclude_call_sigs, payload=payload)
+        _iter_active_subagents(state or {}, batch_entries=batch_entries, exclude_call_sigs=exclude_call_sigs, payload=payload)
         if state is not None or batch_entries
         else []
     )
@@ -679,12 +679,12 @@ def _validate_and_prepare_subagent_entry(
         return _entry_deny(spec_err)
     if spec_file:
         spawn_record["spec_file"] = spec_file
-    return None, spawn_record, target_model
+    return None, cast(SubagentRecord, spawn_record), target_model
 
 
 def _handle_invoke_subagent(
-    payload: Dict[str, Any], args: Dict[str, Any], state: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
+    payload: HookPayload, args: Dict[str, Any], state: Optional[GuardState] = None
+) -> HookResponse:
     if state is None:
         state = _load_state(payload)
     call_id = _extract_call_id(payload)
@@ -721,8 +721,8 @@ def _handle_invoke_subagent(
         )
     existing_retry_sigs = {sig for sig in entry_call_sigs if sig in recorded_calls}
 
-    validated_items: List[Tuple[int, Dict[str, Any], Dict[str, Any], str, str]] = []
-    batch_entries: List[Dict[str, Any]] = []
+    validated_items: List[Tuple[int, Dict[str, Any], SubagentRecord, str, str]] = []
+    batch_entries: List[SubagentRecord] = []
     for idx, raw_item in enumerate(entries):
         item = raw_item if isinstance(raw_item, dict) else {}
         denial, spawn_record, target_model = _validate_and_prepare_subagent_entry(
@@ -759,28 +759,27 @@ def _handle_invoke_subagent(
 
         if call_sig not in recorded_calls:
             recorded_calls.append(call_sig)
-            if spawn_record.get("mode") == "best_of_n" and spawn_record.get("cohort"):
-                c_id = spawn_record["cohort"]
+            if spawn_record.get("mode") == "best_of_n" and (c_id := spawn_record.get("cohort")):
                 cohort_entry = state.setdefault("cohorts", {}).setdefault(
                     c_id, {"total_spawned": 0, "succeeded": [], "failed": [], "created_at": time.time()}
                 )
                 cohort_entry["total_spawned"] = int(cohort_entry.get("total_spawned", 0) or 0) + 1
                 spawn_record["candidate_id"] = f"{c_id}#{cohort_entry['total_spawned']}"
-                if spawn_record.get("eval_cmd"):
-                    cohort_entry["eval_cmd"] = spawn_record["eval_cmd"]
-            if spawn_record.get("mode") == "council" and spawn_record.get("council_id"):
+                if ev := spawn_record.get("eval_cmd"):
+                    cohort_entry["eval_cmd"] = ev
+            if spawn_record.get("mode") == "council" and (council_v := spawn_record.get("council_id")):
                 s_type = str(spawn_record.get("type_name") or spawn_record.get("type") or "").strip().lower()
                 _record_council_member(
                     state,
-                    str(spawn_record["council_id"]),
+                    str(council_v),
                     str(spawn_record.get("role") or s_type or "member"),
                     spawn_record.get("council_role"),
                     str(spawn_record.get("model") or target_model),
                     is_judge_type=(s_type == "judge"),
                 )
             state.setdefault("pending_spawns", []).append(spawn_record)
-            if spawn_record.get("eval_cmd"):
-                state["active_eval_cmd"] = spawn_record["eval_cmd"]
+            if ev := spawn_record.get("eval_cmd"):
+                state["active_eval_cmd"] = ev
             state_changed = True
         new_item = dict(item)
         if item.get("Model") != target_model:
@@ -795,14 +794,13 @@ def _handle_invoke_subagent(
     return {"decision": "allow"}
 
 
-def _lookup_recipient_meta(payload: Dict[str, Any], state: Dict[str, Any], recipient: str) -> Optional[Dict[str, Any]]:
+def _lookup_recipient_meta(payload: HookPayload, state: GuardState, recipient: str) -> Optional[Mapping[str, Any]]:
     """Resolve recipient subagent or swarm worker metadata from local state or sibling brain state."""
     raw_recipient = (recipient or "").strip()
     if not raw_recipient:
         return None
     norm_recipient = raw_recipient.lower()
-    for bucket_key in ("subagents", "swarm_workers"):
-        bucket = state.get(bucket_key)
+    for bucket_key, bucket in (("subagents", state.get("subagents")), ("swarm_workers", state.get("swarm_workers"))):
         if isinstance(bucket, dict):
             hit = bucket.get(raw_recipient) or bucket.get(norm_recipient)
             if isinstance(hit, dict):
@@ -829,7 +827,7 @@ def _lookup_recipient_meta(payload: Dict[str, Any], state: Dict[str, Any], recip
 
 
 def _sync_sibling_recipient_state(
-    payload: Dict[str, Any], raw_recipient: str, recipient: str, parsed_allowed: Optional[List[str]],
+    payload: HookPayload, raw_recipient: str, recipient: str, parsed_allowed: Optional[List[str]],
     stage_match: Optional[re.Match[str]], reactivate_impl: bool, deferred_actions: Optional[List[Callable[[], None]]],
     *, spec_file: Optional[str] = None, reuse_count: Optional[int] = None, reuse_call_ids: Optional[List[str]] = None,
     bump_dispatch: bool = False, known_recipient: bool = False,
@@ -882,8 +880,8 @@ def _sync_sibling_recipient_state(
 
 
 def _check_send_message_impl_reuse(
-    payload: Dict[str, Any], recipient: str, recipient_meta: Dict[str, Any], spec_file: Optional[str]
-) -> Tuple[Optional[Dict[str, Any]], int, List[str], str, bool]:
+    payload: HookPayload, recipient: str, recipient_meta: Mapping[str, Any], spec_file: Optional[str]
+) -> Tuple[Optional[HookResponse], int, List[str], str, bool]:
     """Validate SPEC_FILE phase boundary and max-2 reuse cap for root->implementer follow-ups."""
     raw_prev_spec = str(recipient_meta.get("spec_file") or "").strip()
     prev_spec = raw_prev_spec
@@ -915,8 +913,8 @@ def _check_send_message_impl_reuse(
 
 
 def _check_send_message_lite_tier(
-    recipient: str, target_meta: Optional[Dict[str, Any]], recipient_type: str, message: str
-) -> Optional[Dict[str, Any]]:
+    recipient: str, target_meta: Optional[Mapping[str, Any]], recipient_type: str, message: str
+) -> Optional[HookResponse]:
     """Block code-mutation or complex (>3 rules) send_message tasks sent to lite-tier subagents."""
     if not isinstance(target_meta, dict):
         return None
@@ -936,7 +934,7 @@ def _check_send_message_lite_tier(
 
 
 def _persist_send_message_updates(
-    payload: Dict[str, Any], state: Dict[str, Any], subagent_info: Any, recipient_meta: Optional[Dict[str, Any]],
+    payload: HookPayload, state: GuardState, subagent_info: Any, recipient_meta: Optional[Mapping[str, Any]],
     recipient_type: str, raw_recipient: str, recipient: str, message: str, parsed_allowed: Optional[List[str]],
     spec_file: Optional[str], is_root: bool, is_root_impl_reuse: bool, is_reuse_retry: bool,
     reuse_count: int, reuse_call_ids: List[str], call_id: str,
@@ -989,11 +987,11 @@ def _persist_send_message_updates(
 
 
 def _handle_send_message(
-    payload: Dict[str, Any],
+    payload: HookPayload,
     args: Dict[str, Any],
-    state: Optional[Dict[str, Any]] = None,
+    state: Optional[GuardState] = None,
     deferred_actions: Optional[List[Callable[[], None]]] = None,
-) -> Dict[str, Any]:
+) -> HookResponse:
     raw_recipient = args.get("Recipient")
     if raw_recipient is not None and not isinstance(raw_recipient, str):
         return _deny("send_message.Recipient must be a string.")
@@ -1022,7 +1020,7 @@ def _handle_send_message(
 
     subagents = state.get("subagents")
     subagent_info = subagents.get(recipient) if isinstance(subagents, dict) else None
-    recipient_meta = subagent_info if isinstance(subagent_info, dict) else _lookup_recipient_meta(payload, state, raw_recipient)
+    recipient_meta = subagent_info if isinstance(subagent_info, dict) else _lookup_recipient_meta(payload, state, raw_recipient or "")
     recipient_type = str((recipient_meta or {}).get("type_name") or (recipient_meta or {}).get("type") or "").strip().lower()
 
     is_research_cand = recipient_type in RESEARCH_VERIFICATION_CANDIDATE_TYPES
@@ -1064,7 +1062,8 @@ def _handle_send_message(
         return _deny(spec_err)
 
     is_root_impl_reuse = bool(is_root and recipient_type == "implementer" and recipient_meta)
-    reuse_count, reuse_call_ids, call_id, is_reuse_retry = 0, [], "", False
+    reuse_count, call_id, is_reuse_retry = 0, "", False
+    reuse_call_ids: List[str] = []
     if is_root_impl_reuse and recipient_meta is not None:
         reuse_denial, reuse_count, reuse_call_ids, call_id, is_reuse_retry = _check_send_message_impl_reuse(payload, recipient, recipient_meta, spec_file)
         if reuse_denial is not None:
@@ -1082,10 +1081,9 @@ def _handle_send_message(
             inv_key = _current_invocation_key(payload, state)
             active_for_msg = _iter_active_subagents(state, exclude_cid=recipient, payload=payload) + _swarm_implementer_conflict_adapters(state, inv_key)
             if (conflict := _find_implementer_overlap(effective_allowed, target_ws, active_for_msg)) is not None:
-                overlap, swarm_hint = conflict
                 return _deny(
                     f"[ORCHESTRATOR GUARD] Overlapping ALLOWED_FILES when reactivating implementer '{recipient}' "
-                    f"in 'inherit' workspace ('{overlap[0]}' vs '{overlap[1]}'). Wait for conflicting implementer to complete or assign disjoint ALLOWED_FILES.{swarm_hint}"
+                    f"in 'inherit' workspace ('{conflict.ours}' vs '{conflict.theirs}'). Wait for conflicting implementer to complete or assign disjoint ALLOWED_FILES.{conflict.swarm_hint}"
                 )
 
     _persist_send_message_updates(
@@ -1096,15 +1094,15 @@ def _handle_send_message(
     return {"decision": "allow"}
 
 
-def _mark_killed(entry: Dict[str, Any]) -> None:
+def _mark_killed(entry: SubagentRecord) -> None:
     entry["active_branch"] = False
     entry["active_worktree"] = False
     entry["status"] = "killed"
 
 
 def _handle_manage_subagents(
-    payload: Dict[str, Any], args: Dict[str, Any], state: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
+    payload: HookPayload, args: Dict[str, Any], state: Optional[GuardState] = None
+) -> HookResponse:
     action = str(args.get("Action") or args.get("action") or "").strip().lower()
     if state is None:
         state = _load_state(payload)
@@ -1118,7 +1116,8 @@ def _handle_manage_subagents(
         for meta in subagents.values():
             if isinstance(meta, dict):
                 _mark_killed(meta)
-        for pending in (state.get("pending_spawns") if isinstance(state.get("pending_spawns"), list) else ()):
+        raw_pending = state.get("pending_spawns")
+        for pending in (raw_pending if isinstance(raw_pending, list) else ()):
             if isinstance(pending, dict):
                 _mark_killed(pending)
         state["pending_spawns"] = []
@@ -1163,14 +1162,14 @@ def _sharded_active_workers(workers: Any, wname: str) -> List[str]:
 
 
 def _check_swarm_same_family_lens_conflict(
-    state: Dict[str, Any],
+    state: GuardState,
     inv_key: str,
     normalized_lens: Optional[str],
     model: str,
     *,
     exclude_names: Set[str],
     exclude_call_id: str = "",
-) -> Optional[Dict[str, Any]]:
+) -> Optional[HookResponse]:
     """Block duplicate REVIEW_LENS among active same-invocation swarm workers on the same model family."""
     if not normalized_lens:
         return None
@@ -1190,7 +1189,7 @@ def _check_swarm_same_family_lens_conflict(
     return None
 
 
-def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str, Any]) -> Dict[str, Any]:
+def _handle_swarm(payload: HookPayload, args: Dict[str, Any], state: GuardState) -> HookResponse:
     """Validate and track swarm tool calls (council anonymity, blind judging, specialist scope, worktrees, EVAL_CMD)."""
     action = str(args.get("action") or "").strip().lower()
     if action in {"status", "models", "title"}:
@@ -1315,9 +1314,10 @@ def _handle_swarm(payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str
             existing = swarm_workers.get(wname)
             prev_snap = None
             if isinstance(existing, dict):
-                prev_snap = dict(existing["_prev_worker"] if isinstance(existing.get("_prev_worker"), dict) else existing)
+                prev_raw = existing.get("_prev_worker")
+                prev_snap = dict(prev_raw if isinstance(prev_raw, dict) else existing)
                 prev_snap.pop("_prev_worker", None)
-            worker_record: Dict[str, Any] = {
+            worker_record: SwarmWorkerRecord = {
                 "name": wname,
                 "base_name": name,
                 "sharded": is_sharded,
@@ -1356,7 +1356,7 @@ def _first_present(args: Dict[str, Any], *keys: str) -> Any:
     return None
 
 
-def _check_forbidden_direct_read(tool_name: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def _check_forbidden_direct_read(tool_name: str, args: Dict[str, Any]) -> Optional[HookResponse]:
     if tool_name not in (SEARCH_TOOLS | READ_TOOLS | DIR_LIST_TOOLS):
         return None
     target = _extract_target_path(tool_name, args)
@@ -1402,13 +1402,13 @@ def _estimate_read_cost(norm_target: str, start_line: Any, end_line: Any) -> Tup
 
 
 def _check_and_record_direct_budget(
-    payload: Dict[str, Any],
+    payload: HookPayload,
     tool_name: str,
     args: Dict[str, Any],
-    state: Optional[Dict[str, Any]] = None,
+    state: Optional[GuardState] = None,
     *,
     parsed: Optional[Any] = None,
-) -> Optional[Dict[str, Any]]:
+) -> Optional[HookResponse]:
     """Enforce direct execution fast-path limits on the root orchestrator."""
     if state is None:
         state = _load_state(payload)
@@ -1431,7 +1431,8 @@ def _check_and_record_direct_budget(
             from guard.shell_tokens import parse_shell_command
             raw_cwd = args.get("Cwd")
             cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd else str(PROJECT_ROOT)
-            cmd = args.get("CommandLine").strip() if isinstance(args.get("CommandLine"), str) else ""
+            raw_cmd = args.get("CommandLine")
+            cmd = raw_cmd.strip() if isinstance(raw_cmd, str) else ""
             p = parsed if parsed is not None else parse_shell_command(cmd)
             return _validate_shell_allowlist(cmd, [s.raw for s in p.subcmds], cwd, plan_allowed, payload, allowlist_label="plan ALLOWED_FILES", parsed=p)
         return None
@@ -1538,8 +1539,8 @@ def _is_unsafe_declared_eval(ev: str) -> bool:
 
 
 def _handle_run_workflow(
-    payload: Dict[str, Any], args: Dict[str, Any], state: Dict[str, Any], roots: List[Path]
-) -> Dict[str, Any]:
+    payload: HookPayload, args: Dict[str, Any], state: GuardState, roots: List[Path]
+) -> HookResponse:
     """Validate run_workflow calls against subagent role restrictions, allowed roots, guard targets, and EVAL_CMD."""
     if _is_strict_readonly_subagent(payload, state):
         sub_type = _get_subagent_type(payload, state) or "readonly"

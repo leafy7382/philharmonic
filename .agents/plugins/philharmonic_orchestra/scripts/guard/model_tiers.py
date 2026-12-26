@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+from guard.types import ModelSettings
+
 MODELS_CONFIG_PATH = Path(__file__).resolve().parents[2] / "models.json"
 
 MODEL_TIERS: Tuple[str, ...] = ("lite", "standard", "frontier", "inherit")
@@ -152,11 +154,11 @@ def _parse_inherit_policy(raw_val: Any, source: str, issues: List[str], current:
     return current
 
 
-def _load_model_settings(
-    config_path: Optional[Path] = None,
-) -> Tuple[Dict[str, str], Dict[str, str], Tuple[str, ...], List[str], str]:
+def _load_model_settings(config_path: Optional[Path] = None) -> ModelSettings:
     """Load merged tier map, alias map, dynamic brand tokens, validation issues, and inherit policy."""
-    tiers, aliases, extra_brands, issues = dict(DEFAULT_TIER_TO_MODEL), dict(DEFAULT_MODEL_ALIASES), [], []
+    tiers, aliases = dict(DEFAULT_TIER_TO_MODEL), dict(DEFAULT_MODEL_ALIASES)
+    extra_brands: List[str] = []
+    issues: List[str] = []
     inherit_policy = DEFAULT_HIGH_REASONING_INHERIT
     cfg_path = config_path if config_path is not None else MODELS_CONFIG_PATH
     if cfg_path.exists():
@@ -211,17 +213,23 @@ def _load_model_settings(
 
     for wire_model in tiers.values():
         extra_brands.extend(_extract_brand_tokens_from_wire_model(wire_model))
-    return tiers, aliases, tuple(sorted(set(extra_brands))), issues, inherit_policy
+    return ModelSettings(
+        tiers=tiers,
+        aliases=aliases,
+        extra_brands=tuple(sorted(set(extra_brands))),
+        issues=issues,
+        high_reasoning_inherit=inherit_policy,
+    )
 
 
 def get_model_tier_map(config_path: Optional[Path] = None) -> Dict[str, str]:
-    return _load_model_settings(config_path=config_path)[0]
+    return _load_model_settings(config_path=config_path).tiers
 
 
 def get_model_runtime_config(config_path: Optional[Path] = None) -> Tuple[Dict[str, str], Dict[str, str], str]:
     """Load (tier_map, alias_map, high_reasoning_inherit_policy) in a single config read."""
-    tiers, aliases, _, _, inherit_policy = _load_model_settings(config_path=config_path)
-    return tiers, aliases, inherit_policy
+    cfg = _load_model_settings(config_path=config_path)
+    return cfg.tiers, cfg.aliases, cfg.high_reasoning_inherit
 
 
 def get_model_for_tier(tier: str, tier_map: Optional[Dict[str, str]] = None) -> str:
@@ -230,7 +238,7 @@ def get_model_for_tier(tier: str, tier_map: Optional[Dict[str, str]] = None) -> 
 
 
 def validate_model_config(config_path: Optional[Path] = None) -> List[str]:
-    return _load_model_settings(config_path=config_path)[3]
+    return _load_model_settings(config_path=config_path).issues
 
 
 def is_third_party_frontier_model(model_name: Optional[str]) -> bool:
@@ -358,8 +366,8 @@ def _compile_blind_judge_leak_patterns(extra_tokens: Tuple[str, ...] = ()) -> Tu
 
 
 def get_council_name_leak_re(config_path: Optional[Path] = None) -> re.Pattern[str]:
-    return _compile_council_name_leak_re(_load_model_settings(config_path=config_path)[2])
+    return _compile_council_name_leak_re(_load_model_settings(config_path=config_path).extra_brands)
 
 
 def get_blind_judge_leak_patterns(config_path: Optional[Path] = None) -> Tuple[re.Pattern[str], ...]:
-    return _compile_blind_judge_leak_patterns(_load_model_settings(config_path=config_path)[2])
+    return _compile_blind_judge_leak_patterns(_load_model_settings(config_path=config_path).extra_brands)

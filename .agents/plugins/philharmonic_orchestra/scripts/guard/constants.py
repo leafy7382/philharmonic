@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
-from typing import Any, Dict
+
+from guard.types import HookPayload
 
 SCRIPT_DIR = Path(__file__).resolve().parent.parent
 
@@ -158,7 +159,7 @@ def _find_project_root() -> Path:
 PROJECT_ROOT = _find_project_root()
 
 
-def _is_sandbox_boundary_error(payload: Dict[str, Any], error_text: str, output_text: str) -> bool:
+def _is_sandbox_boundary_error(payload: HookPayload, error_text: str, output_text: str) -> bool:
     """Return True if the error is an environment/sandbox restriction rather than a genuine code/command failure."""
     return (
         payload.get("sandboxError") is True
@@ -233,7 +234,7 @@ def _is_simple_readonly_prompt(prompt_text: str) -> bool:
     return not MUTATION_VERBS_RE.search(cleaned) and _count_prompt_rules(prompt_text) <= 3
 
 
-def _extract_call_id(payload: Dict[str, Any]) -> str:
+def _extract_call_id(payload: HookPayload) -> str:
     """Extract a deterministic tool call identifier from toolCall.id or stepIdx."""
     raw_tc = payload.get("toolCall")
     tool_call = raw_tc if isinstance(raw_tc, dict) else {}
