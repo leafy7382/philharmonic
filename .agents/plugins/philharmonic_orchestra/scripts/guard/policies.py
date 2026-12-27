@@ -194,14 +194,18 @@ def _shell_guard_or_state_violation(
         _is_guard_state_target, _is_in_allowed_scratch_dir, _resolve_cmd_target,
     )
     from guard.shell_targets import _is_mutating_or_wrapper_shell_subcmd
-    from guard.shell_tokens import _UNQUOTED_REDIR_OUT_RE, parse_shell_command
+    from guard.shell_tokens import _UNQUOTED_REDIR_OUT_RE, _is_safe_cargo_bin_path, parse_shell_command
 
     p = parsed if parsed is not None else parse_shell_command(cmd)
     if p.has_nul_surr or p.has_ansi_c:
         return "syntax"
     same_subs = [s.raw for s in p.subcmds] == list(sub_cmds)
     iter_subs = p.subcmds if same_subs else tuple(s for sc in sub_cmds for s in parse_shell_command(sc).subcmds)
-    has_dynamic_verb = any((s.raw_verb and ("$" in s.raw_verb or "`" in s.raw_verb)) or (not s.verb and ("$" in s.raw or "`" in s.raw)) for s in iter_subs)
+    has_dynamic_verb = any(
+        (s.raw_verb and ("$" in s.raw_verb or "`" in s.raw_verb) and not (s.verb == "cargo" and _is_safe_cargo_bin_path(s.raw_verb)))
+        or (not s.verb and ("$" in s.raw or "`" in s.raw))
+        for s in iter_subs
+    )
     is_root = _is_root_orchestrator(payload, state)
     if is_root and (p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or has_dynamic_verb):
         return "syntax"

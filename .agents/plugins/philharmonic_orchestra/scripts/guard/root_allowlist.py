@@ -15,12 +15,15 @@ from guard.path_guards import (
     _is_guard_plugin_target, _is_guard_state_target, _is_in_allowed_scratch_dir,
     _is_readonly_canonical_guard_invocation, _is_staging_or_tmp_path, _is_tmp_path, _resolve_cmd_target,
 )
-from guard.shell_targets import _LINTER_VERBS, _is_safe_linter_subcmd, _is_safe_readonly_git_tokens, _parse_git_tokens
+from guard.shell_targets import (
+    _LINTER_VERBS, _is_safe_cargo_linter_subcmd, _is_safe_linter_subcmd,
+    _is_safe_node_check_subcmd, _is_safe_readonly_git_tokens, _parse_git_tokens,
+)
 from guard.shell_tokens import (
     FlagSpec, ParsedCommand, ParsedSubcmd, SAFE_READONLY_SHELL_VERBS, _PY_VERB_RE,
     _UNQUOTED_REDIR_OUT_RE, _advance_effective_cwd, _has_nul_or_surrogate_input,
-    _is_canonical_cmd_path, _is_declared_eval_command, _parse_python_cli,
-    _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
+    _is_canonical_cmd_path, _is_declared_eval_command, _is_safe_cargo_bin_path, _is_safe_export_subcmd,
+    _parse_node_cli, _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
 )
 
 _ROOT_DEV_META_VERBS = frozenset({
@@ -273,10 +276,12 @@ def _is_root_allowlisted_subcmd(
 
     has_input_redir = sub.has_in_redir
     verb, raw_tok, arg_tokens, arg_uq = sub.verb, sub.raw_verb, list(sub.args), list(sub.arg_uq)
-    if sub.unwrap_unv or sub.opaque or not verb or (any(ch in raw_tok for ch in _BAD_VERB_CHARS) and not (verb == "[" and _is_canonical_cmd_path("[", raw_tok))) or any(
-        uq and ("{" in t or "}" in t) and t != "{}" and not _SIMPLE_PARAM_RE.fullmatch(t) for t, uq in zip(arg_tokens, arg_uq)
+    if sub.unwrap_unv or sub.opaque or not verb or (any(ch in raw_tok for ch in _BAD_VERB_CHARS) and not (verb == "[" and _is_canonical_cmd_path("[", raw_tok)) and not (verb == "cargo" and _is_safe_cargo_bin_path(raw_tok))) or any(
+        uq and ("{" in (s_tok := _SIMPLE_PARAM_RE.sub("", t)) or "}" in s_tok) for t, uq in zip(arg_tokens, arg_uq)
     ):
         return False, cur_dir
+    if verb == "export" and sub.next_delim in ("&&", ";", "\n") and _is_safe_export_subcmd(sub):
+        return True, cur_dir
 
     is_py_verb, is_canon = bool(_PY_VERB_RE.match(verb)), _is_canonical_cmd_path(verb, raw_tok, cwd=cur_dir, payload=payload)
     if Path(raw_tok).name.lower() == "orchestrator_guard.py":
@@ -301,14 +306,19 @@ def _is_root_allowlisted_subcmd(
             return True, cur_dir
     if _is_declared_eval_command(sc, state, payload, parsed_sub=sub):
         return True, cur_dir
-    if is_canon and _is_test_command(sc, cur_dir=cur_dir, payload=payload, parsed_sub=sub):
+    safe_chain = sub.prec_delim != "||" and sub.next_delim not in ("||", ";")
+    if is_canon and safe_chain and _is_test_command(sc, cur_dir=cur_dir, payload=payload, parsed_sub=sub):
         if not _is_guard_plugin_cwd(cur_dir) and not _is_staging_or_tmp_path(_resolve_cmd_target(".", cur_dir), payload):
             if _check_test_runner_args(verb, arg_tokens, cur_dir, payload):
                 return True, cur_dir
     if (verb in _ROOT_DEV_META_VERBS or is_py_verb) and is_canon and not is_piped_in and not has_input_redir:
         if (arg_tokens and all(t in _VERSION_HELP_FLAGS for t in arg_tokens)) or (verb == "go" and arg_tokens == ["version"]):
             return True, cur_dir
-    if verb in _LINTER_VERBS and is_canon and _is_safe_linter_subcmd(verb, arg_tokens, cur_dir, payload, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False):
+    if is_canon and safe_chain and (
+        (verb in _LINTER_VERBS and _is_safe_linter_subcmd(verb, arg_tokens, cur_dir, payload, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False))
+        or (verb == "cargo" and _is_safe_cargo_linter_subcmd(arg_tokens, cur_dir, payload, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False))
+        or (verb == "node" and _is_safe_node_check_subcmd(arg_tokens, cur_dir, payload, is_piped_in=is_piped_in, has_input_redir=has_input_redir, cwd_unknown=False))
+    ):
         return True, cur_dir
     if is_canon and (verb in SAFE_READONLY_SHELL_VERBS or verb in _READONLY_VERB_BLOCKED_FLAGS) and _is_safe_readonly_verb_invocation(verb, arg_tokens, arg_uq):
         return True, cur_dir
@@ -390,17 +400,23 @@ def _is_safe_scratch_python_script_invocation(
 ) -> bool:
     """Return True only for a clean python/python3 <script.py> invocation targeting allowed scratch/ paths."""
     try:
-        if mentions_state or not cmd or not sub_cmds or len(sub_cmds) != 1: return False
+        if mentions_state or not cmd or not sub_cmds: return False
         p = parsed if parsed is not None else parse_shell_command(cmd)
-        if p.has_nul_surr or p.has_ansi_c or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_subshell or p.has_named_fd or p.redir_targets or len(p.subcmds) != 1: return False
-        if bool(p.redir_targets) or bool(_UNQUOTED_REDIR_OUT_RE.search(p.unquoted)) or "<" in p.unquoted or any(ch in p.unquoted for ch in ("$", "`", "{", "}", "*", "?")): return False
+        if p.has_nul_surr or p.has_ansi_c or p.has_heredoc_subst or p.has_unclosed or p.has_cmd_subst or p.has_subshell or p.has_named_fd or p.redir_targets or not p.subcmds: return False
+        tail_subs = list(p.subcmds)
+        while len(tail_subs) > 1 and tail_subs[0].next_delim in ("&&", ";", "\n") and _is_safe_export_subcmd(tail_subs[0]):
+            tail_subs.pop(0)
+        if len(tail_subs) != 1: return False
+        sub = tail_subs[0]
+        if bool(_UNQUOTED_REDIR_OUT_RE.search(sub.unquoted)) or "<" in sub.unquoted or any(ch in sub.unquoted for ch in ("$", "`", "{", "}", "*", "?")): return False
         if _is_guard_plugin_cwd(cwd) or _is_under_root(cwd, (PROJECT_ROOT / ".agents" / ".state").resolve()): return False
-        sub = p.subcmds[0]
-        if sub.prec_delim or sub.next_delim or sub.has_in_redir or sub.redir_targets: return False
-        if sub.unwrap_unv or sub.opaque or not sub.verb or not _PY_VERB_RE.fullmatch(sub.verb) or _has_shell_path_expansion(sub.raw_verb) or any(ch in sub.raw_verb for ch in ("$", "`", "{", "*", "?")): return False
+        if sub.prec_delim not in (None, "&&", ";", "\n") or sub.next_delim or sub.has_in_redir or sub.redir_targets: return False
+        is_py = bool(_PY_VERB_RE.fullmatch(sub.verb))
+        is_node = sub.verb == "node"
+        if sub.unwrap_unv or sub.opaque or not sub.verb or not (is_py or is_node) or _has_shell_path_expansion(sub.raw_verb) or any(ch in sub.raw_verb for ch in ("$", "`", "{", "*", "?")): return False
         arg_tokens = list(sub.args)
-        ok_py, mode, target, _ = _parse_python_cli(arg_tokens)
-        if not ok_py or mode != "script" or not target or target == "-": return False
+        ok_cli, mode, target, _ = _parse_python_cli(arg_tokens) if is_py else _parse_node_cli(arg_tokens)
+        if not ok_cli or mode not in (("script",) if is_py else ("script", "check")) or not target or target == "-": return False
         art_raw = payload.get("artifactDirectoryPath")
         res_art = Path(os.path.expanduser(str(art_raw))).resolve() if art_raw else None
         brain_root = res_art.parent if (res_art is not None and res_art.parent.name == "brain") else None

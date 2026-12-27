@@ -20,7 +20,9 @@ from guard.path_guards import (
 from guard.shell_tokens import (
     FlagSpec, ParsedCommand, ParsedSubcmd, SAFE_READONLY_SHELL_VERBS, SAFE_XARGS_READONLY_CMDS,
     _OPAQUE_EXEC_VERBS, _PY_VERB_RE, _SHELL_WRAPPER_VERBS, _UNVERIFIABLE_WRAPPERS,
-    _advance_effective_cwd, _is_canonical_cmd_path, _parse_python_cli, _payload_has_raw_cr, _unwrap_shell_command_tokens_with_raw, parse_shell_command, walk_cli_flags,
+    _advance_effective_cwd, _has_nul_or_surrogate_input, _is_canonical_cmd_path, _is_safe_cargo_bin_path,
+    _is_safe_export_subcmd, _parse_node_cli, _parse_python_cli, _payload_has_raw_cr,
+    _unwrap_shell_command_tokens_with_raw, parse_shell_command, walk_cli_flags,
 )
 
 # Table-driven simple file mutators: verb -> (val_flags, short_val_chars)
@@ -33,6 +35,8 @@ _PERM_MUTATORS = frozenset({"chmod", "chown", "chgrp"})
 _CHMOD_LONG_FLAGS = frozenset({"--recursive", "--changes", "--silent", "--quiet", "--verbose", "--preserve-root", "--no-preserve-root"})
 _COPY_MOVE_MUTATORS = frozenset({"cp", "mv", "ln", "install"})
 _LINTER_VERBS = frozenset({"mypy", "pylint", "pyright", "flake8", "tsc", "playwright", "ruff", "black", "isort"})
+_CARGO_LINT_SUBCMDS = frozenset({"check", "clippy"})
+_CARGO_LINT_BAD_OPTS = frozenset({"--fix", "--allow-dirty", "--allow-staged", "--allow-no-vcs", "--target-dir", "--manifest-path", "--config", "--config-file", "--out-dir", "--emit", "--codegen", "--extern", "--sysroot", "-o", "-C"})
 _BAD_LINTER_OPTS = frozenset({"--init", "--load-plugins", "--init-hook", "--rcfile", "--output", "-o", "--output-file", "--eval-args", "--fix", "--fix-only", "--unsafe-fixes", "--add-noqa", "--write", "-i", "--in-place", "--sqlite-cache", "--install-types", "--cache-dir", "--shadow-file", "--config-file", "--config", "-c", "--settings-path", "--settings-file", "--python-executable", "--custom-typeshed", "--custom-typeshed-dir", "--junit-xml", "--reporter"})
 _DEV_META_FLAGS = frozenset({"--version", "-V", "--help", "-h"})
 _SAFE_DEV_META_VERBS = frozenset({
@@ -166,6 +170,38 @@ def _is_safe_linter_subcmd(verb: str, arg_tokens: List[str], cur_dir: str, paylo
     if verb == "isort" and not _has_standalone(frozenset({"--check", "--diff", "--check-only"})): return False
     if verb == "ruff" and "format" in arg_tokens and not _has_standalone(frozenset({"--check", "--diff"})): return False
     return not any(_is_staging_or_tmp_path(_resolve_cmd_target(t.split("=", 1)[-1], cur_dir), payload) or _is_guard_plugin_target(t.split("=", 1)[-1], cur_dir) or _is_guard_state_target(t.split("=", 1)[-1], payload=payload, cwd=cur_dir) for t in arg_tokens if t != "--" and (not t.startswith("-") or "=" in t))
+
+
+def _is_safe_cargo_linter_subcmd(arg_tokens: List[str], cur_dir: str, payload: HookPayload, *, is_piped_in: bool, has_input_redir: bool, cwd_unknown: bool) -> bool:
+    """Validate read-only `cargo check` and `cargo clippy` invocations."""
+    if cwd_unknown or is_piped_in or has_input_redir or not arg_tokens or arg_tokens[0] not in _CARGO_LINT_SUBCMDS:
+        return False
+    if _is_guard_plugin_cwd(cur_dir) or _is_staging_or_tmp_path(_resolve_cmd_target(".", cur_dir), payload):
+        return False
+    rest = arg_tokens[1:]
+    if walk_cli_flags(rest, FlagSpec(bad_opts=_CARGO_LINT_BAD_OPTS, bad_short_chars="oC", stop_at_dd=False, gnu_abbrev=False)).bad_hit:
+        return False
+    return not any(
+        _is_staging_or_tmp_path(_resolve_cmd_target(t.split("=", 1)[-1], cur_dir), payload)
+        or _is_guard_plugin_target(t.split("=", 1)[-1], cur_dir)
+        or _is_guard_state_target(t.split("=", 1)[-1], payload=payload, cwd=cur_dir)
+        for t in rest if t != "--" and (not t.startswith("-") or "=" in t)
+    )
+
+
+def _is_safe_node_check_subcmd(arg_tokens: List[str], cur_dir: str, payload: HookPayload, *, is_piped_in: bool, has_input_redir: bool, cwd_unknown: bool) -> bool:
+    """Validate read-only `node --check` / `node -c` syntax-check invocations."""
+    if cwd_unknown or is_piped_in or has_input_redir or _is_guard_plugin_cwd(cur_dir) or _is_staging_or_tmp_path(_resolve_cmd_target(".", cur_dir), payload):
+        return False
+    ok, mode, _, files = _parse_node_cli(arg_tokens)
+    if not ok or mode != "check" or not files:
+        return False
+    for f in files:
+        if _has_nul_or_surrogate_input(f) or _has_shell_path_expansion(f):
+            return False
+        if _is_staging_or_tmp_path(_resolve_cmd_target(f, cur_dir), payload) or _is_guard_plugin_target(f, cur_dir, payload=payload) or _is_guard_state_target(f, payload=payload, cwd=cur_dir):
+            return False
+    return True
 
 
 def _sed_script_has_unsafe_cmd(script: str) -> bool:
@@ -398,6 +434,25 @@ def _extract_python_subcmd_targets(
     return (_flag_protected_candidates(args, eff_cwd, payload, guard_sentinel) if mode != "c" else []), True
 
 
+def _extract_node_subcmd_targets(
+    sub: ParsedSubcmd, eff_cwd: str, payload: HookPayload, guard_sentinel: str,
+    *, is_piped_in: bool, has_in_redir: bool, cwd_unknown: bool,
+) -> Tuple[List[str], bool]:
+    """Extract write targets and unverifiable flag for node invocations."""
+    args = list(sub.args)
+    bad_cwd = cwd_unknown or _is_guard_plugin_cwd(eff_cwd) or _is_staging_or_tmp_path(_resolve_cmd_target(".", eff_cwd), payload)
+    if not bad_cwd and _is_safe_dev_meta_cmd("node", sub.raw_verb, args, is_piped_in, has_in_redir):
+        return [], False
+    if _is_test_command(sub.raw, cur_dir=eff_cwd, payload=payload, parsed_sub=sub):
+        return [], bad_cwd or not _check_test_runner_args("node", args, eff_cwd, payload)
+    if not sub.redir_targets and _is_safe_node_check_subcmd(args, eff_cwd, payload, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown):
+        return [], False
+    _, mode, _, other_args = _parse_node_cli(args)
+    if mode == "eval":
+        return _flag_protected_candidates(other_args, eff_cwd, payload, guard_sentinel), True
+    return _flag_protected_candidates(args, eff_cwd, payload, guard_sentinel), True
+
+
 def _extract_find_subcmd_targets(
     args: List[str], eff_cwd: str, payload: HookPayload, guard_sentinel: str
 ) -> Tuple[List[str], bool]:
@@ -454,6 +509,8 @@ def _extract_other_verb_targets(
         return [], bad_cwd or not _check_test_runner_args(verb, args, eff_cwd, payload)
     if verb in _LINTER_VERBS:
         return [], not _is_safe_linter_subcmd(verb, args, eff_cwd, payload, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown)
+    if verb == "cargo" and _is_safe_cargo_linter_subcmd(args, eff_cwd, payload, is_piped_in=is_piped_in, has_input_redir=has_in_redir, cwd_unknown=cwd_unknown):
+        return [], False
     if verb in SAFE_READONLY_SHELL_VERBS:
         return [], False
     if verb == "find":
@@ -504,9 +561,15 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
                 has_unv = True
         elif not verb:
             has_unv = has_unv or (bool(sc.strip()) and bool(sub.tokens))
-        elif any(ch in raw_tok for ch in "${}*?[]<>()"):
+        elif any(ch in raw_tok for ch in "${}*?[]<>()") and not (verb == "cargo" and _is_safe_cargo_bin_path(raw_tok)):
             write_targets.extend(_flag_protected_candidates([raw_tok, *args], eff_cwd, safe_payload, guard_sentinel))
             has_unv = True
+        elif verb == "export":
+            if _is_safe_export_subcmd(sub):
+                has_unv = has_unv or sub.next_delim not in ("&&", ";", "\n")
+            else:
+                write_targets.extend(_flag_protected_candidates(args, eff_cwd, safe_payload, guard_sentinel))
+                has_unv = True
         elif verb in (_SHELL_WRAPPER_VERBS | _UNVERIFIABLE_WRAPPERS | _OPAQUE_EXEC_VERBS):
             if not _is_safe_dev_meta_cmd(verb, raw_tok, args, is_piped_in, has_in_redir):
                 write_targets.extend(_flag_protected_candidates(args, eff_cwd, safe_payload, guard_sentinel))
@@ -565,6 +628,10 @@ def _extract_shell_write_targets(cmd: str, sub_cmds: List[str], cwd: str = "", p
                 has_unv = True
         elif _PY_VERB_RE.match(verb):
             tgts, sub_unv = _extract_python_subcmd_targets(sub, eff_cwd, safe_payload, guard_sentinel, is_piped_in=is_piped_in, has_in_redir=has_in_redir, cwd_unknown=cwd_unknown)
+            write_targets.extend(tgts)
+            has_unv = has_unv or sub_unv
+        elif verb == "node":
+            tgts, sub_unv = _extract_node_subcmd_targets(sub, eff_cwd, safe_payload, guard_sentinel, is_piped_in=is_piped_in, has_in_redir=has_in_redir, cwd_unknown=cwd_unknown)
             write_targets.extend(tgts)
             has_unv = has_unv or sub_unv
         else:

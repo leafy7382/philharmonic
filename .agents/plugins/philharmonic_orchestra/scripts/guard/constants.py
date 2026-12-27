@@ -105,7 +105,7 @@ SANDBOX_BOUNDARY_ERROR_RE = re.compile(
 TEST_CMD_START_RE = re.compile(
     r"^\s*(?:(?:[A-Za-z_][A-Za-z0-9_]*\+?=\S+\s+)*"
     r"(?:(?:python3?|py|uv\s+run|poetry\s+run|pipenv\s+run|npx|bunx)\s+(?:-m\s+)?)?)?"
-    r"(?:pytest|unittest|cargo\s+test|npm\s+test|pnpm\s+test|yarn\s+test|go\s+test|jest|vitest|tox|nox)\b"
+    r"(?:pytest|unittest|cargo\s+(?:test|nextest\s+run)|node\s+--test|npm\s+test|pnpm\s+test|yarn\s+test|go\s+test|jest|vitest|tox|nox)\b"
 )
 DOC_EXTENSIONS = {".md", ".txt", ".rst", ".adoc"}
 NON_CODE_CLEANUP_DIRS = frozenset({"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".wheels"})

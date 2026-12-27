@@ -82,7 +82,7 @@ def _is_within_allowed_roots(target: Optional[str], roots: List[Path]) -> bool:
 
 def _command_stays_in_workspace(command_line: str, cwd: str, roots: List[Path], *, parsed: Optional[Any] = None) -> bool:
     """Return True unless the command targets obvious paths outside allowed roots."""
-    from guard.shell_tokens import _advance_effective_cwd, parse_shell_command
+    from guard.shell_tokens import _advance_effective_cwd, _is_safe_cargo_bin_path, _is_safe_path_env_val, parse_shell_command
 
     p = parsed if parsed is not None else parse_shell_command(command_line)
     if p.has_nul_surr or p.has_ansi_c or p.has_subshell:
@@ -97,7 +97,11 @@ def _command_stays_in_workspace(command_line: str, cwd: str, roots: List[Path], 
         norm = posixpath.normpath(re.sub(r"^/+", "/", raw_path))
         return (allow_sys and (norm == "/tmp" or norm.startswith(ALLOWED_SYSTEM_PATH_PREFIXES))) or _is_within_allowed_roots(norm, roots)
 
-    def _tok_ok(tok: str, cur_dir: Path, cmd_verb: str) -> bool:
+    def _tok_ok(tok: str, cur_dir: Path, cmd_verb: str, raw_verb: str = "") -> bool:
+        if tok.startswith("PATH=") and _is_safe_path_env_val(tok[5:]):
+            return True
+        if cmd_verb == "cargo" and tok == raw_verb and _is_safe_cargo_bin_path(tok):
+            return True
         if tok.startswith("-C") and len(tok) > 2:
             tok = tok[2:]
         elif "=" in tok and not tok.startswith("=") and (tok.startswith("--") or tok.split("=", 1)[1].startswith(("/", "~", "$")) or ".." in tok.split("=", 1)[1]):
@@ -150,7 +154,7 @@ def _command_stays_in_workspace(command_line: str, cwd: str, roots: List[Path], 
                  and not re.match(r"^[A-Za-z_][A-Za-z0-9_%-]*\+?=", t)),
                 "",
             )
-            if any(not _tok_ok(tok, Path(cur_dir), cmd_verb) for tok in toks):
+            if any(not _tok_ok(tok, Path(cur_dir), cmd_verb, sub.raw_verb) for tok in toks):
                 return False
     return True
 

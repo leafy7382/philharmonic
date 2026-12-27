@@ -18,7 +18,7 @@ from guard.path_guards import (
 from guard.shell_tokens import (
     FlagSpec, ParsedCommand, ParsedSubcmd, _OPAQUE_EXEC_VERBS, _PY_VERB_RE, _SHELL_WRAPPER_VERBS,
     _advance_effective_cwd, _fold_shell_line_continuations, _has_nul_or_surrogate_input,
-    _has_unquoted_cmd_subst, _is_canonical_cmd_path, _is_dangerous_env_assignment,
+    _has_unquoted_cmd_subst, _is_canonical_cmd_path, _is_dangerous_env_assignment, _is_safe_export_subcmd,
     _parse_python_cli, _payload_has_raw_cr, parse_shell_command, walk_cli_flags,
 )
 
@@ -45,17 +45,25 @@ _GO_BAD = frozenset({
     "--cpuprofile", "-memprofile", "--memprofile", "-blockprofile", "--blockprofile", "-mutexprofile",
     "--mutexprofile", "-trace", "--trace", "-outputdir", "--outputdir", "-o", "--o",
 })
-# Shared test-runner rules: (req_subcmd, bad_opts, bad_short_chars, bad_words, stop_at_dd, check_staging)
-_TEST_RUNNER_RULES: Dict[str, Tuple[Optional[str], frozenset[str], str, frozenset[str], bool, bool]] = {
-    "jest": (None, _JEST_BAD, "vucR", frozenset(), True, True),
-    "vitest": (None, _JEST_BAD, "vucR", frozenset({"init", "list", "bench"}), True, True),
-    "npm": ("test", _NPM_BAD, "crC", frozenset(), False, True),
-    "pnpm": ("test", _NPM_BAD, "crC", frozenset(), False, True),
-    "yarn": ("test", _NPM_BAD, "crC", frozenset(), False, True),
-    "tox": (None, frozenset({"-", "--", "-c", "--conf", "--root", "--installpkg", "--force-dep"}), "c", frozenset(), False, False),
-    "nox": (None, frozenset({"-", "--", "-f", "--noxfile", "--installpkg", "--force-dep"}), "f", frozenset(), False, False),
-    "go": ("test", _GO_BAD, "", frozenset(), True, True),
-    "cargo": ("test", frozenset({"--target-dir", "--manifest-path", "--config", "--list"}), "", frozenset(), True, False),
+_CARGO_TEST_BAD = frozenset({"--target-dir", "--manifest-path", "--config", "--config-file", "--user-config-file", "--archive-file", "--workspace-remap", "--list"})
+_NODE_TEST_BAD = frozenset({
+    "-e", "--eval", "-p", "--print", "-c", "--check", "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "--env-file", "--env-file-if-exists", "--watch", "--watch-path", "--test-watch", "--test-reporter-destination",
+    "--test-update-snapshots", "--redirect-warnings", "--diagnostic-dir", "--report-directory", "--report-filename",
+    "--cpu-prof", "--cpu-prof-dir", "--heap-prof", "--heap-prof-dir",
+})
+# Shared test-runner rules: (req_subcmds, bad_opts, bad_short_chars, bad_words, gnu_abbrev, check_staging)
+_TEST_RUNNER_RULES: Dict[str, Tuple[Tuple[Tuple[str, ...], ...], frozenset[str], str, frozenset[str], bool, bool]] = {
+    "jest": ((), _JEST_BAD, "vucR", frozenset(), True, True),
+    "vitest": ((), _JEST_BAD, "vucR", frozenset({"init", "list", "bench"}), True, True),
+    "npm": ((("test",),), _NPM_BAD, "crC", frozenset(), True, True),
+    "pnpm": ((("test",),), _NPM_BAD, "crC", frozenset(), True, True),
+    "yarn": ((("test",),), _NPM_BAD, "crC", frozenset(), True, True),
+    "tox": ((), frozenset({"-", "--", "-c", "--conf", "--root", "--installpkg", "--force-dep"}), "c", frozenset(), True, False),
+    "nox": ((), frozenset({"-", "--", "-f", "--noxfile", "--installpkg", "--force-dep"}), "f", frozenset(), True, False),
+    "go": ((("test",),), _GO_BAD, "", frozenset(), True, True),
+    "cargo": ((("test",), ("nextest", "run")), _CARGO_TEST_BAD, "", frozenset(), False, False),
+    "node": ((("--test",),), _NODE_TEST_BAD, "epcr", frozenset(), False, True),
 }
 
 
@@ -115,12 +123,13 @@ def _check_test_runner_args(verb: str, arg_tokens: List[str], cur_dir: str = "",
         return mod == "unittest" and _check_unittest_args(mod_args, cur_dir, safe_pl)
     if (rule := _TEST_RUNNER_RULES.get(verb)) is None:
         return True
-    req_sub, bad_opts, bad_short, bad_words, _, chk_staging = rule
-    if req_sub is not None:
-        if not arg_tokens or arg_tokens[0] != req_sub:
+    req_subs, bad_opts, bad_short, bad_words, gnu_abbrev, chk_staging = rule
+    if req_subs:
+        matched = next((len(p) for p in req_subs if tuple(arg_tokens[: len(p)]) == p), 0)
+        if not matched:
             return False
-        arg_tokens = arg_tokens[1:]
-    if walk_cli_flags(arg_tokens, FlagSpec(bad_opts=bad_opts, bad_short_chars=bad_short, stop_at_dd=False, gnu_abbrev=True)).bad_hit:
+        arg_tokens = arg_tokens[matched:]
+    if walk_cli_flags(arg_tokens, FlagSpec(bad_opts=bad_opts, bad_short_chars=bad_short, stop_at_dd=False, gnu_abbrev=gnu_abbrev)).bad_hit:
         return False
     if any(t in bad_words for t in arg_tokens):
         return False
@@ -219,13 +228,16 @@ def _is_test_command(
             if cd_unv:
                 return False
             continue
-        if verb in {"export", "declare", "typeset", "local", "readonly"}:
-            if any(_is_dangerous_env_assignment(t if "=" in t else f"{t}=") for t in args_t if t != "--" and not t.startswith("-")):
+        if verb == "export":
+            if not _is_safe_export_subcmd(sub):
                 return False
             continue
+        if verb in {"declare", "typeset", "local", "readonly"}:
+            return False
+        rule = _TEST_RUNNER_RULES.get(verb)
         is_runner = (
-            verb in {"pytest", "py.test", "unittest", "jest", "vitest", "tox", "nox"}
-            or (verb in {"npm", "pnpm", "yarn", "go", "cargo"} and bool(args_t) and args_t[0] == "test")
+            verb in {"pytest", "py.test", "unittest"}
+            or (rule is not None and (not rule[0] or any(tuple(args_t[: len(p)]) == p for p in rule[0])))
             or (_PY_VERB_RE.match(verb) and _parse_python_cli(args_t)[:3] in {(True, "m", "pytest"), (True, "m", "py.test"), (True, "m", "unittest")})
         )
         if not is_runner:

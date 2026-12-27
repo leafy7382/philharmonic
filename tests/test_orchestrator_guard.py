@@ -6868,6 +6868,212 @@ class TestOrchestratorGuard(unittest.TestCase):
         rem = self._pre_inv(base=sub_p)
         self.assertIn("start directly with STATUS: (no preamble)", rem["injectSteps"][0]["ephemeralMessage"])
 
+    def test_rust_node_runners_env_prefixes_chaining_and_heuristics(self) -> None:
+        import guard.ast_guard as guard_ast
+
+        root_p = self._brain_payload("root-rust-node", lastUserInput="/philharmonic rust and node fixes")
+        orchestrator_guard._cli_activate(root_p)
+        self._reg_sub("implementer", "impl-rn-scoped", "flash", payload=root_p, allowed_files=["src/lib.rs"])
+        self._reg_sub("implementer", "impl-rn-free", "flash", payload=root_p)
+        impl_scoped = dict(root_p, conversationId="impl-rn-scoped", isSubagent=True)
+        impl_free = dict(root_p, conversationId="impl-rn-free", isSubagent=True)
+
+        # 1. Safe env / PATH prefixes in PreToolUse + PostToolUse clear dirty test_receipt & unblock Stop
+        safe_prefixed_tests = (
+            'export PATH="$HOME/.cargo/bin:$PATH" && CARGO_TERM_COLOR=never cargo test',
+            'export PATH="$HOME/.cargo/bin:$PATH"; CARGO_TERM_COLOR=never NO_COLOR=1 cargo test',
+            'export PATH="$HOME/.cargo/bin:$PATH"\nCARGO_TERM_COLOR=never cargo test',
+            'PATH="$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never RUST_BACKTRACE=1 CI=1 cargo test',
+            'PATH="/home/alice/.cargo/bin:$PATH" CARGO_TERM_COLOR=never cargo test',
+            'export PATH="$HOME/.cargo/bin${PATH:+:$PATH}" && cargo test --workspace',
+            'export PATH="$HOME/.cargo/bin:${PATH:-}" && cargo test',
+            'env PATH="$HOME/.cargo/bin:$PATH" CARGO_TERM_COLOR=never cargo test',
+            '"$HOME/.cargo/bin/cargo" test',
+        )
+        for idx, cmd in enumerate(safe_prefixed_tests, start=1):
+            self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "last_mutated_file": "web/js/ui_browse.js", "last_test_cmd": "", "mutation_epoch": idx})
+            res_root = self._pre("run_command", {"CommandLine": cmd}, base=root_p, invocationNum=idx)
+            self.assertEqual(res_root["decision"], "allow", f"Root should allow {cmd!r}: {res_root}")
+            res_impl = self._pre("run_command", {"CommandLine": cmd}, base=impl_scoped, invocationNum=idx)
+            self.assertEqual(res_impl["decision"], "allow", f"Scoped impl should allow {cmd!r}: {res_impl}")
+            self._post("run_command", {"CommandLine": cmd}, exit_code=0, call_id=f"rn_pre_{idx}", base=root_p)
+            st_out = orchestrator_guard._cli_status(root_p)
+            self.assertFalse(st_out["testReceipt"]["dirty"], f"Receipt should clear for {cmd!r}")
+            self.assertTrue(st_out["testReceipt"]["verified"], f"Receipt should verify for {cmd!r}")
+            self.assertEqual(self._stop(base=root_p, invocationNum=idx, executionNum=idx)["decision"], "allow")
+
+        # Unsafe PATH / dangerous Cargo & Rust env prefixes must remain denied and never clear receipt
+        unsafe_prefixed = (
+            'PATH=/tmp/evil:$PATH cargo test',
+            'export PATH="/tmp/evil:$PATH" && cargo test',
+            'export PATH=".:$PATH" && cargo test',
+            'export PATH=":$PATH" && cargo test',
+            'export PATH="$HOME/evil:$PATH" && cargo test',
+            'export CARGO_BUILD_RUSTC=/tmp/evil && cargo test',
+            'export RUSTFLAGS="-C linker=sh" && cargo test',
+            'CARGO_ENCODED_RUSTFLAGS=foo cargo test',
+            "export X='a[$(id)]' && cargo test",
+            'export PATH="$HOME/.cargo/bin:$PATH"',
+        )
+        for idx, bad_cmd in enumerate(unsafe_prefixed, start=100):
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_cmd}, base=root_p, invocationNum=idx)["decision"], "deny", f"Root must deny {bad_cmd!r}")
+            self.assertFalse(guard_ast._is_test_command(bad_cmd), f"_is_test_command must reject {bad_cmd!r}")
+
+        # 2. Rust & built-in Node test runners + read-only linters/syntax checks
+        new_test_runners = (
+            "cargo nextest run",
+            "cargo nextest run --workspace --all-targets",
+            "cargo nextest run -E 'test(foo)'",
+            "node --test",
+            "node --test tests/ui.test.mjs",
+            "node --test --test-reporter=spec tests/ui.test.mjs",
+        )
+        for idx, cmd in enumerate(new_test_runners, start=200):
+            self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "last_mutated_file": "web/js/ui_browse.js", "last_test_cmd": "", "mutation_epoch": idx})
+            self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root should allow {cmd!r}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, base=impl_scoped, invocationNum=idx)["decision"], "allow", f"Scoped impl should allow {cmd!r}")
+            self._post("run_command", {"CommandLine": cmd}, exit_code=0, call_id=f"rn_test_{idx}", base=root_p)
+            rec = self._load_st(root_p)["test_receipt"]
+            self.assertFalse(rec["dirty"], f"Should clear receipt: {cmd!r}")
+            self.assertTrue(rec["verified"], f"Should verify receipt: {cmd!r}")
+
+        new_linters = (
+            "cargo check",
+            "cargo check --all-targets",
+            "cargo check --all",
+            "cargo clippy",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo clippy --all",
+            "node --check web/js/ui_browse.js",
+            "node -c web/js/ui_browse.js",
+            "cargo check && cargo clippy --all-targets -- -D warnings",
+        )
+        for idx, cmd in enumerate(new_linters, start=300):
+            self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "last_mutated_file": "web/js/ui_browse.js", "last_test_cmd": "", "mutation_epoch": idx})
+            self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root should allow linter {cmd!r}")
+            # Scoped implementer only has ALLOWED_FILES: src/lib.rs; read-only lint/check must not require write allowlist
+            self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, base=impl_scoped, invocationNum=idx)["decision"], "allow", f"Scoped impl should allow linter {cmd!r}")
+            self._post("run_command", {"CommandLine": cmd}, exit_code=0, call_id=f"rn_lint_{idx}", base=root_p)
+            rec = self._load_st(root_p)["test_receipt"]
+            self.assertTrue(rec["dirty"], f"Linter alone must NOT clear receipt: {cmd!r}")
+            self.assertFalse(rec["verified"], f"Linter alone must NOT verify receipt: {cmd!r}")
+
+        bad_runners_and_linters = (
+            "cargo nextest list",
+            "cargo nextest run --no-run",
+            "cargo nextest run --list",
+            "cargo nextest run --target-dir=/tmp/t",
+            "cargo nextest run --manifest-path Cargo.toml",
+            "cargo nextest run --workspace-remap=/tmp/x",
+            "cargo clippy --fix",
+            "cargo clippy --fix --allow-dirty",
+            "cargo clippy --target-dir=/tmp/t",
+            "cargo clippy --manifest-path Cargo.toml",
+            "cargo clippy -- -C linker=sh",
+            "cargo check --config 'build.rustc=\"sh\"'",
+            "node --test -e 'console.log(1)'",
+            "node --test --test-reporter-destination=/tmp/out",
+            "node --test --test-update-snapshots",
+            "node --test /tmp/fake.test.mjs",
+            "node --check",
+            "node --check -",
+            "node --check -r evil.js web/js/ui_browse.js",
+            "node --check /tmp/evil.js",
+            "node --check .agents/hooks.json",
+        )
+        for bad_cmd in bad_runners_and_linters:
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_cmd}, base=root_p)["decision"], "deny", f"Root must deny {bad_cmd!r}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_cmd}, base=impl_scoped)["decision"], "deny", f"Scoped impl must deny {bad_cmd!r}")
+            self.assertFalse(guard_ast._is_test_command(bad_cmd), f"_is_test_command must reject {bad_cmd!r}")
+
+        # 3. &&-chaining of verified test + lint commands (and rejecting ||, ;, $(...), backticks)
+        valid_chains = (
+            "cargo nextest run && cargo clippy --all-targets -- -D warnings",
+            "cargo clippy --all-targets -- -D warnings && cargo nextest run",
+            'export PATH="$HOME/.cargo/bin:$PATH" && cargo nextest run && cargo clippy --all-targets -- -D warnings',
+            "node --check web/js/ui_browse.js && node --test",
+        )
+        for idx, cmd in enumerate(valid_chains, start=400):
+            self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "last_mutated_file": "src/lib.rs", "last_test_cmd": "", "mutation_epoch": idx})
+            self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, base=root_p, invocationNum=idx)["decision"], "allow", f"Root should allow chain {cmd!r}")
+            self.assertEqual(self._pre("run_command", {"CommandLine": cmd}, base=impl_scoped, invocationNum=idx)["decision"], "allow", f"Scoped impl should allow chain {cmd!r}")
+            self._post("run_command", {"CommandLine": cmd}, exit_code=0, call_id=f"rn_chain_{idx}", base=root_p)
+            rec = self._load_st(root_p)["test_receipt"]
+            self.assertFalse(rec["dirty"], f"Chain should clear receipt: {cmd!r}")
+            self.assertTrue(rec["verified"], f"Chain should verify receipt: {cmd!r}")
+
+        # Failing exit code in chain does not clear receipt
+        self._seed_state(root_p, test_receipt={"dirty": True, "code_dirty": True, "verified": False, "last_mutated_file": "src/lib.rs", "last_test_cmd": "", "mutation_epoch": 450})
+        self._post("run_command", {"CommandLine": "cargo nextest run && cargo clippy --all-targets -- -D warnings"}, exit_code=101, call_id="rn_chain_fail", base=root_p)
+        self.assertTrue(self._load_st(root_p)["test_receipt"]["dirty"])
+
+        bad_chains = (
+            "cargo nextest run || true",
+            "cargo nextest run; cargo clippy --all-targets -- -D warnings",
+            "node --test || echo ok",
+            "cargo test && $(id)",
+            "cargo test && `echo hi`",
+        )
+        for bad_chain in bad_chains:
+            self.assertEqual(self._pre("run_command", {"CommandLine": bad_chain}, base=root_p)["decision"], "deny", f"Root must deny {bad_chain!r}")
+            self.assertFalse(guard_ast._is_test_command(bad_chain), f"_is_test_command must reject {bad_chain!r}")
+
+        # 4A. Scratch path false positive for node scratch scripts
+        scratch_dir = Path(root_p["artifactDirectoryPath"]) / "scratch"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        benign_mjs = scratch_dir / "test_ui_browse.mjs"
+        benign_mjs.write_text("const items = [{title: 'a'}]; console.log(items.map(x => x.title));\n", encoding="utf-8")
+        evil_state_mjs = scratch_dir / "evil_state.mjs"
+        evil_state_mjs.write_text("import fs from 'fs'; fs.readFileSync('orchestrator_state.json');\n", encoding="utf-8")
+
+        for ok_scratch_node in (
+            f"node {benign_mjs}",
+            f"node {benign_mjs} 2>/dev/null",
+            f'export PATH="$HOME/.cargo/bin:$PATH" && node {benign_mjs}',
+        ):
+            res_free = self._pre("run_command", {"CommandLine": ok_scratch_node}, base=impl_free)
+            self.assertEqual(res_free["decision"], "allow", f"Unrestricted impl should allow {ok_scratch_node!r}: {res_free}")
+
+        res_root_mjs = self._pre("run_command", {"CommandLine": f"node {benign_mjs}"}, base=root_p)
+        self.assertEqual(res_root_mjs["decision"], "deny")
+        self.assertIn("closed-world allowlist", res_root_mjs["reason"])
+        self.assertNotIn("Direct modification of guard state files", res_root_mjs["reason"])
+
+        # Scratch node --test must not forge a passing test receipt; malicious scratch scripts stay blocked
+        self.assertFalse(guard_ast._is_test_command(f"node --test {benign_mjs}", payload=root_p))
+        for bad_scratch_node in (
+            f"node {evil_state_mjs}",
+            f"node {benign_mjs} {Path(root_p['artifactDirectoryPath']) / 'orchestrator_state.json'}",
+            f"node {benign_mjs} > {scratch_dir}/out.txt",
+        ):
+            res_bad_s = self._pre("run_command", {"CommandLine": bad_scratch_node}, base=impl_free)
+            self.assertEqual(res_bad_s["decision"], "deny", f"Must deny unsafe scratch node cmd {bad_scratch_node!r}")
+
+        # 4B. Quoted => / inline JS object literals in node -e must not trigger plugin/state false positives
+        for inline_js in (
+            "node -e 'const f = x => x.title; console.log(f({title: 1}))'",
+            "node -e 'const f = x => { return x.title; }; console.log(f({title: \"a > b\"}))'",
+            "node -e 'const s = `val=${1 + 2}`; console.log(s)'",
+        ):
+            res_impl_js = self._pre("run_command", {"CommandLine": inline_js}, base=impl_free)
+            self.assertEqual(res_impl_js["decision"], "allow", f"Unrestricted impl should allow {inline_js!r}: {res_impl_js}")
+            res_root_js = self._pre("run_command", {"CommandLine": inline_js}, base=root_p)
+            self.assertEqual(res_root_js["decision"], "deny")
+            self.assertIn("closed-world allowlist", res_root_js["reason"])
+            self.assertNotIn("guard plugin files", res_root_js["reason"])
+            self.assertNotIn("guard state files", res_root_js["reason"])
+
+        # Genuine plugin/state modification via node -e or unquoted redirection remains strictly blocked
+        res_evil_plugin = self._pre("run_command", {"CommandLine": "node -e \"require('fs').writeFileSync('.agents/hooks.json', 'x')\""}, base=impl_free)
+        self.assertEqual(res_evil_plugin["decision"], "deny")
+        self.assertIn("guard plugin files", res_evil_plugin["reason"])
+        res_evil_redir = self._pre("run_command", {"CommandLine": "node -e 'console.log(1)' > .agents/hooks.json"}, base=impl_free)
+        self.assertEqual(res_evil_redir["decision"], "deny")
+        self.assertIn("guard plugin files", res_evil_redir["reason"])
+        res_evil_state = self._pre("run_command", {"CommandLine": "node -e \"require('fs').unlinkSync('orchestrator_state.json')\""}, base=impl_free)
+        self.assertEqual(res_evil_state["decision"], "deny")
+        self.assertIn("guard state files", res_evil_state["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

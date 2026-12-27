@@ -20,8 +20,17 @@ _SHELL_WRAPPER_VERBS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "ash", "cs
 _UNVERIFIABLE_WRAPPERS = frozenset({"flock", "script", "stdbuf", "parallel", "busybox", "strace", "ltrace", "chrt", "ionice", "taskset", "unshare", "nsenter", "chroot", "watch", "prlimit", "setarch", "linux32", "linux64", "numactl", "setsid", "ed", "ex", "uvx"})
 _OPAQUE_EXEC_VERBS = _UNVERIFIABLE_WRAPPERS | {"bun", "deno", "expect", "tclsh", "wish", "rscript", "julia", "pwsh", "sqlite3"}
 _SAFE_NPX_RUNNERS = frozenset({"jest", "vitest", "mocha", "ava", "tap", "playwright", "tsc", "pyright", "mypy"})
-_DANGEROUS_ENV_VARS = frozenset({"GCONV_PATH", "HOSTALIASES", "LOCPATH", "NLSPATH", "ENV", "BASH_ENV", "CDPATH", "IFS", "PROMPT_COMMAND", "PS4", "FPATH", "ZDOTDIR", "SHELL", "PATH", "GLOBIGNORE", "GIT_EXTERNAL_DIFF", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_PROXY_COMMAND", "GIT_UPLOAD_PACK", "GIT_RECEIVE_PACK", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_ALLOW_PROTOCOL", "GNUPGHOME", "SSLKEYLOGFILE", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "EDITOR", "VISUAL", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONUSERBASE", "PYTHONINSPECT", "PYTHONWARNINGS", "PYTHONBREAKPOINT", "PYTHONCOERCECLOCALE", "PYTHONDEVMODE", "PYTHONMALLOC", "PYTHONPYCACHEPREFIX", "PERL5LIB", "PERLLIB", "PERL5OPT", "RUBYLIB", "RUBYOPT", "NODE_OPTIONS", "NODE_PATH", "AWKPATH", "AWKLIBPATH", "LUA_PATH", "LUA_CPATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_SOURCE", "GIT_GRAFT_FILE", "GIT_NOTES_REF", "GIT_REPLACE_REF_BASE", "HISTFILE", "LESSOPEN", "LESSCLOSE", "MANPAGER", "BROWSER", "TMPDIR", "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "GOFLAGS", "GOENV", "CC", "CXX", "LD", "AR", "AS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_HOME", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR", "RIPGREP_CONFIG_PATH", "PYLINTRC", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR", "TOX_OVERRIDE", "TOX_CONF", "TOX_WORK_DIR"})
-_DANGEROUS_ENV_PREFIXES = ("LD_", "DYLD_", "GIT_TRACE", "LUA_INIT", "NPM_CONFIG_", "YARN_", "PNPM_", "CARGO_TARGET_", "CARGO_REGISTRIES_", "UV_", "PIP_", "POETRY_", "PIPENV_", "PYTEST_", "TOX_")
+_DANGEROUS_ENV_VARS = frozenset({"GCONV_PATH", "HOSTALIASES", "LOCPATH", "NLSPATH", "ENV", "BASH_ENV", "CDPATH", "IFS", "PROMPT_COMMAND", "PS4", "FPATH", "ZDOTDIR", "SHELL", "PATH", "GLOBIGNORE", "GIT_EXTERNAL_DIFF", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS", "GIT_PROXY_COMMAND", "GIT_UPLOAD_PACK", "GIT_RECEIVE_PACK", "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH", "CURL_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_ALLOW_PROTOCOL", "GNUPGHOME", "SSLKEYLOGFILE", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "all_proxy", "EDITOR", "VISUAL", "PYTHONSTARTUP", "PYTHONHOME", "PYTHONEXECUTABLE", "PYTHONUSERBASE", "PYTHONINSPECT", "PYTHONWARNINGS", "PYTHONBREAKPOINT", "PYTHONCOERCECLOCALE", "PYTHONDEVMODE", "PYTHONMALLOC", "PYTHONPYCACHEPREFIX", "PERL5LIB", "PERLLIB", "PERL5OPT", "RUBYLIB", "RUBYOPT", "NODE_OPTIONS", "NODE_PATH", "AWKPATH", "AWKLIBPATH", "LUA_PATH", "LUA_CPATH", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_SOURCE", "GIT_GRAFT_FILE", "GIT_NOTES_REF", "GIT_REPLACE_REF_BASE", "HISTFILE", "LESSOPEN", "LESSCLOSE", "MANPAGER", "BROWSER", "TMPDIR", "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "GOFLAGS", "GOENV", "CC", "CXX", "LD", "AR", "AS", "RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "RUSTDOCFLAGS", "CARGO_HOME", "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_TARGET_DIR", "CARGO_ENCODED_RUSTFLAGS", "RIPGREP_CONFIG_PATH", "PYLINTRC", "MYPY_CACHE_DIR", "RUFF_CACHE_DIR", "TOX_OVERRIDE", "TOX_CONF", "TOX_WORK_DIR"})
+_DANGEROUS_ENV_PREFIXES = ("LD_", "DYLD_", "GIT_TRACE", "LUA_INIT", "NPM_CONFIG_", "YARN_", "PNPM_", "CARGO_TARGET_", "CARGO_REGISTRIES_", "CARGO_ALIAS_", "UV_", "PIP_", "POETRY_", "PIPENV_", "PYTEST_", "TOX_")
+_SAFE_SYS_PATH_DIRS = frozenset({"/usr/local/bin", "/usr/local/sbin", "/usr/bin", "/usr/sbin", "/bin", "/sbin", "/snap/bin", "/usr/local/go/bin", "/opt/homebrew/bin", "/opt/homebrew/sbin", "/home/linuxbrew/.linuxbrew/bin"})
+_SAFE_USER_PATH_SUFFIX_RE = re.compile(r"^(?:\.cargo/bin|\.local/bin|\.volta/bin|\.asdf/shims|\.mise/shims|\.rustup/toolchains/[A-Za-z0-9._-]+/bin|\.nvm/versions/node/[A-Za-z0-9._-]+/bin)$")
+_SAFE_HOME_PREFIX_RE = re.compile(r"^(?:\$HOME|\$\{HOME\}|~|/root|/(?:home|Users)/[A-Za-z0-9._-]+)/(.+)$")
+_SAFE_PATH_REFS = frozenset({"$PATH", "${PATH}"})
+_SAFE_EXPORT_ENV_VARS = frozenset({"NO_COLOR", "CI", "CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR", "TERM", "COLORTERM", "RUST_BACKTRACE", "RUST_LOG", "RUST_LOG_STYLE", "RUST_MIN_STACK", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "CARGO_NET_OFFLINE", "CARGO_NET_RETRY", "CARGO_HTTP_DEBUG", "NEXTEST_SHOW_PROGRESS", "NEXTEST_HIDE_PROGRESS_BAR", "NEXTEST_STATUS_LEVEL", "NEXTEST_FINAL_STATUS_LEVEL", "NEXTEST_NO_FAIL_FAST", "NEXTEST_COLOR", "NODE_ENV", "TZ", "LC_ALL", "LANG", "PYTHONUNBUFFERED"})
+_SAFE_EXPORT_ENV_PREFIXES = ("CARGO_TERM_", "RUST_TEST_")
+_SAFE_EXPORT_SCALAR_RE = re.compile(r"^[A-Za-z0-9._:,/@+= -]*$")
+_NODE_CHECK_SAFE_FLAGS = frozenset({"--no-warnings", "--experimental-strip-types", "--experimental-vm-modules", "--enable-source-maps"})
+_NODE_SAFE_INPUT_TYPES = frozenset({"module", "commonjs"})
 _SAFE_GIT_EDITOR_VALS = frozenset({"", "true", "/bin/true", "/usr/bin/true", ":", "false", "/bin/false"})
 _SAFE_PAGER_VALS = frozenset({"", "cat", "/bin/cat", "/usr/bin/cat", "true", "/bin/true", "/usr/bin/true", ":"})
 _TOKEN_REDIR_OP_RE = re.compile(r"(?:&>>|&>|>>|>\||>&|<<<|<<-|<<|<>|<&|<(?!\()|>(?!\())")
@@ -307,6 +316,54 @@ def _strip_leading_env_assignments(cmd: str) -> str:
     return _parse_leading_env_assignments(_fold_shell_line_continuations(cmd))[1] if cmd else ""
 
 
+def _is_safe_path_segment(seg: str) -> bool:
+    """Return True if a single colon-delimited PATH segment is a safe system, toolchain, or $PATH entry."""
+    if not seg or ".." in seg or any(ch in seg for ch in "\x00\r\n\t *?[]`<>|&;()"):
+        return False
+    if seg in _SAFE_PATH_REFS:
+        return True
+    norm_seg = seg.rstrip("/")
+    if norm_seg in _SAFE_SYS_PATH_DIRS:
+        return True
+    if norm_seg.startswith("/"):
+        try:
+            res_seg, proj, tmp = Path(norm_seg).resolve(), PROJECT_ROOT.resolve(), Path("/tmp").resolve()
+            if res_seg == tmp or tmp in res_seg.parents or res_seg == proj or proj in res_seg.parents:
+                return False
+        except (OSError, ValueError):
+            return False
+    if m := _SAFE_HOME_PREFIX_RE.fullmatch(norm_seg):
+        return bool(_SAFE_USER_PATH_SUFFIX_RE.fullmatch(m.group(1)))
+    try:
+        home_str = str(Path.home().resolve()).rstrip("/")
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if home_str and not home_str.startswith("/tmp") and norm_seg.startswith(home_str + "/"):
+        return bool(_SAFE_USER_PATH_SUFFIX_RE.fullmatch(norm_seg[len(home_str) + 1 :]))
+    return False
+
+
+def _is_safe_path_env_val(val: str) -> bool:
+    """Return True iff PATH assignment value only references safe system/toolchain bin dirs and $PATH."""
+    if not val or _has_nul_or_surrogate_input(val):
+        return False
+    cleaned = val.replace("${PATH:-}", "$PATH")
+    for suf in ("${PATH:+:$PATH}", "${PATH:+:${PATH}}"):
+        if cleaned.endswith(suf):
+            cleaned = cleaned[: -len(suf)]
+            break
+    for pre in ("${PATH:+$PATH:}", "${PATH:+${PATH}:}"):
+        if cleaned.startswith(pre):
+            cleaned = cleaned[len(pre) :]
+            break
+    return bool(cleaned) and all(_is_safe_path_segment(seg) for seg in cleaned.split(":"))
+
+
+def _is_safe_cargo_bin_path(raw_tok: str) -> bool:
+    """Return True if raw_tok is a safe user-toolchain ~/.cargo/bin/cargo executable path."""
+    return bool(raw_tok and "/" in raw_tok and raw_tok.endswith("/.cargo/bin/cargo") and _is_safe_path_segment(raw_tok[: -len("/cargo")]))
+
+
 def _is_dangerous_env_assignment(tok: str) -> bool:
     """Return True if a KEY=VAL or KEY+=VAL assignment injects preload/shell/git/interpreter code-exec risk."""
     name, eq, val = tok.partition("=")
@@ -325,7 +382,36 @@ def _is_dangerous_env_assignment(tok: str) -> bool:
         return val not in _SAFE_GIT_EDITOR_VALS
     if name in {"GIT_PAGER", "PAGER"}:
         return val not in _SAFE_PAGER_VALS
+    if name == "PATH":
+        return not _is_safe_path_env_val(val)
     return any(seg not in {"", "."} for seg in val.split(":")) if name == "PYTHONPATH" else (upper.startswith(_DANGEROUS_ENV_PREFIXES) or name in _DANGEROUS_ENV_VARS or upper in _DANGEROUS_ENV_VARS)
+
+
+def _is_safe_export_subcmd(sub: ParsedSubcmd) -> bool:
+    """Return True if sub is a clean `export VAR=val ...` setting only safe PATH or toolchain/CI scalar env vars."""
+    if (
+        sub.verb != "export" or not _is_canonical_cmd_path("export", sub.raw_verb)
+        or sub.unwrap_unv or sub.opaque or sub.has_in_redir or sub.redir_targets or sub.has_named_fd
+        or sub.is_piped_in or sub.subshell_opens or sub.subshell_closes
+    ):
+        return False
+    args = list(sub.args[1:] if (sub.args and sub.args[0] == "--") else sub.args)
+    if not args:
+        return False
+    for tok in args:
+        name, eq, val = tok.partition("=")
+        if not eq or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return False
+        if name == "PATH":
+            if not _is_safe_path_env_val(val):
+                return False
+        elif (
+            (name not in _SAFE_EXPORT_ENV_VARS and not name.startswith(_SAFE_EXPORT_ENV_PREFIXES))
+            or _is_dangerous_env_assignment(tok)
+            or not _SAFE_EXPORT_SCALAR_RE.fullmatch(val)
+        ):
+            return False
+    return True
 
 
 class FlagSpec(NamedTuple):
@@ -461,11 +547,13 @@ def _is_workspace_venv_runner(
 def _is_canonical_cmd_path(
     verb: str, raw_tok: str, *, cwd: str = "", payload: Optional[HookPayload] = None,
 ) -> bool:
-    """Return True if raw_tok is bare or in /bin, /usr/bin, /usr/local/bin (or sys.executable / workspace venv runner)."""
+    """Return True if raw_tok is bare or in /bin, /usr/bin, /usr/local/bin (or sys.executable / workspace venv / ~/.cargo/bin)."""
     if "/" not in raw_tok:
         return True
     low = raw_tok.lower()
     if low in {f"/bin/{verb}", f"/usr/bin/{verb}", f"/usr/local/bin/{verb}"}:
+        return True
+    if verb == "cargo" and _is_safe_cargo_bin_path(raw_tok):
         return True
     if verb in {"pytest", "py.test"} or _PY_VERB_RE.match(verb):
         if bool(_PY_VERB_RE.match(verb)) and bool(sys.executable) and low == sys.executable.lower():
@@ -595,6 +683,55 @@ def _parse_python_cli(arg_tokens: List[str]) -> Tuple[bool, str, str, List[str]]
         else:
             return not skip_next, "script", tok, arg_tokens[idx + 1 :]
     return (False, "none", "", []) if skip_next else ((True, "meta", "", []) if (arg_tokens and all(t in {"--version", "-V", "--help", "-h"} for t in arg_tokens)) else (True, "none", "", []))
+
+
+def _parse_node_cli(arg_tokens: List[str]) -> Tuple[bool, str, str, List[str]]:
+    """Parse Node CLI flags, returning (ok, mode, target_or_code, rest_or_other_args)."""
+    check_mode = saw_test = after_dd = skip_input_type = False
+    script_safe = True
+    non_code: List[str] = []
+    pos: List[str] = []
+    for idx, tok in enumerate(arg_tokens):
+        if skip_input_type:
+            if tok not in _NODE_SAFE_INPUT_TYPES:
+                script_safe = False
+            skip_input_type = False
+            non_code.append(tok)
+        elif not after_dd and tok == "--":
+            after_dd = True
+            non_code.append(tok)
+        elif not after_dd and tok in {"-e", "--eval", "-p", "--print", "-pe", "-ep"}:
+            code = arg_tokens[idx + 1] if idx + 1 < len(arg_tokens) else ""
+            return bool(code), "eval", code, non_code + arg_tokens[idx + 2 :]
+        elif not after_dd and tok.startswith(("--eval=", "--print=")):
+            code = tok.split("=", 1)[1]
+            return bool(code), "eval", code, non_code + arg_tokens[idx + 1 :]
+        elif not after_dd and tok in {"-c", "--check"}:
+            check_mode = True
+            non_code.append(tok)
+        elif not after_dd and tok.startswith("-") and tok != "-":
+            opt, has_eq, val = tok.partition("=")
+            if tok == "--test":
+                saw_test = True
+            elif tok in _NODE_CHECK_SAFE_FLAGS:
+                pass
+            elif opt == "--input-type":
+                if has_eq:
+                    if val not in _NODE_SAFE_INPUT_TYPES:
+                        script_safe = False
+                else:
+                    skip_input_type = True
+            else:
+                script_safe = False
+            non_code.append(tok)
+        else:
+            pos.append(tok)
+            if not check_mode and len(pos) == 1:
+                return (script_safe and not skip_input_type and tok != "-"), "script", tok, arg_tokens[idx + 1 :]
+            non_code.append(tok)
+    if check_mode:
+        return (script_safe and not saw_test and not skip_input_type and bool(pos) and "-" not in pos), "check", (pos[0] if pos else ""), pos
+    return False, "none", "", []
 
 
 class ParsedSubcmd(NamedTuple):
@@ -1074,7 +1211,8 @@ def _is_unsafe_eval_command(cmd_str: str, *, parsed: Optional[ParsedCommand] = N
         if s.unwrap_unv or s.opaque: return True
         args_t = list(s.args)
         if s.verb and (
-            s.verb in (_SHELL_WRAPPER_VERBS | _UNVERIFIABLE_WRAPPERS | _OPAQUE_EXEC_VERBS | _MUTATING_EVAL_VERBS | {"pushd", "popd"}) or _INTERPRETER_EVAL_RE.match(s.verb)
+            s.verb in (_SHELL_WRAPPER_VERBS | _UNVERIFIABLE_WRAPPERS | _OPAQUE_EXEC_VERBS | _MUTATING_EVAL_VERBS | {"pushd", "popd"})
+            or (_INTERPRETER_EVAL_RE.match(s.verb) and not (s.verb == "node" and bool(args_t) and args_t[0] == "--test" and _is_canonical_cmd_path("node", s.raw_verb)))
             or (s.verb in (SAFE_READONLY_SHELL_VERBS | set(_UNSAFE_EVAL_FLAG_OPTS) | {"git", "test", "["}) and not _is_canonical_cmd_path(s.verb, s.raw_verb))
             or (s.verb == "git" and not _is_safe_git_inspection_command(s.raw, parsed_sub=s))
             or (_PY_VERB_RE.match(s.verb) and (not _is_canonical_cmd_path(s.verb, s.raw_verb) or s.has_in_redir or not (py := _parse_python_cli(args_t))[0] or py[1] == "c"))
@@ -1155,6 +1293,9 @@ def _is_declared_eval_command(cmd: str, state: GuardState, payload: HookPayload,
         if matched_len:
             matched_eval = True
             idx += matched_len
+            continue
+        if s.verb == "export" and s.next_delim in ("&&", ";", "\n") and _is_safe_export_subcmd(s):
+            idx += 1
             continue
         sub_for_stripped = s if not s.env_assigns else None
         next_dir, is_cd, cd_unv = _advance_effective_cwd(stripped, cur_eval_dir, parsed_sub=sub_for_stripped)
